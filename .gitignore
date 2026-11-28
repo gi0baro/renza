@@ -3,7 +3,7 @@ third_party/llama.cpp/
 build/
 build-*/
 __pycache__/
-/data/
+/data
 # Scaffolding for the port, kept on disk until it is done, never committed.
 /PLAN.md
 /docs/
