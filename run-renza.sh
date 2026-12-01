@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: %s PRESET\nPresets: qwen\n' "$0" >&2
+    printf 'Usage: %s PRESET\nPresets: qwen, deepseek\n' "$0" >&2
     exit 2
 }
 
@@ -17,6 +17,7 @@ case $1 in
         native=$RENZA_MODELS/swift-IQ3_S/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf
         export STRATA_ADAPT_FETCH=1 STRATA_SELECT_TWO_PASS=1 STRATA_IQ4_W4A8=1 STRATA_ROUTE_TAIL_SKIP=0
         args=(
+            -c 262144
             -m "$native"
             --pack "$RENZA_DATA/qwen/pack"
             --mtp-model "$RENZA_DATA/qwen/mtp/rt"
@@ -30,6 +31,21 @@ case $1 in
             --adapt-every 2 --adapt-swaps 96 --adapt-decay 0.837 --pool-workers 6
         )
         ;;
+    deepseek)
+        native=$RENZA_MODELS/deepseek41-flash-1017/DeepSeek-V4.1-Flash-1017-CoderPlus240-IQ2_XXS-00001-of-00004.gguf
+        export MAYA_DS4_DRAFT_VRAM=16 DS4_FLOW_COPY_DMA=1
+        args=(
+            -c 1000000
+            -m "$native"
+            --pack "$RENZA_DATA/deepseek41-flash-1017/pack"
+            --prefill-chunk 8192
+            --kv-disk-dir "$RENZA_KV_DIR" --kv-disk-space-mb 4096
+            --kv-cache-cold-max-tokens 0
+            --
+            --expert-profile "$RENZA_MODELS/deepseek41-flash-1017/magma/expert-profile-240.bin"
+            --reserve-mib 390 --cpu-threads 6
+        )
+        ;;
     *) usage ;;
 esac
 
@@ -41,4 +57,4 @@ if [[ ! -x $binary ]]; then
     exit 1
 fi
 
-exec "$binary" -c 262144 --host 0.0.0.0 --port 8844 --api-key "$RENZA_API_KEY" "${args[@]}"
+exec "$binary" --host 0.0.0.0 --port "${RENZA_PORT:-8844}" --api-key "$RENZA_API_KEY" "${args[@]}"

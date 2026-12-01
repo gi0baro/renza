@@ -12,9 +12,8 @@ extern "C" {
 #endif
 
 /* The session contract between the server (C) and the engine (C++/CUDA behind
- * this C ABI).  ds4.h pruned to what the server needs and Strata's engine can
- * provide; docs/work/renza-h-mapping.md maps every function to its Strata
- * mechanism.
+ * this C ABI), derived from ds4.h.  See docs/work/renza-h-mapping.md for
+ * the Strata implementation.
  *
  * renza_engine is the loaded model; renza_session is one mutable inference
  * timeline over it.  The server hands the session whole token prefixes
@@ -64,7 +63,8 @@ typedef struct {
 } renza_tokens;
 
 typedef enum {
-    RENZA_MODEL_QWEN4 = 1,  /* Qwen3.8-Flash-Next (GGUF architecture qwen4exp) */
+    RENZA_MODEL_QWEN4 = 1,       /* Qwen3.8-Flash-Next (GGUF architecture qwen4exp) */
+    RENZA_MODEL_DEEPSEEK41 = 2,  /* DeepSeek V4.1 (GGUF architecture deepseek41) */
 } renza_model_family;
 
 /* Same values as ds4_think_mode. */
@@ -90,15 +90,17 @@ typedef enum {
     RENZA_LOG_ERROR,
 } renza_log_type;
 
-/* Numeric fields left at RENZA_OPTION_DEFAULT and NULL strings are not passed
- * to Strata, whose own default applies.  RENZA_OPTION_AUTO is Strata's
- * "auto" for expert_cache and prefill_chunk. */
+/* Set fields map to the selected engine's flags.  Numeric fields left at
+ * RENZA_OPTION_DEFAULT and NULL strings leave the engine's own defaults in
+ * force.  Setting a field or using AUTO where the engine has no meaning for
+ * it refuses the open. */
 #define RENZA_OPTION_DEFAULT (-1)
 #define RENZA_OPTION_AUTO (-2)
 
+/* Flag names in the field comments are Strata's. */
 typedef struct {
-    const char *pack_dir;        /* --pack (required) */
-    const char *native_gguf;     /* --native: first shard (required; also the tokenizer's source) */
+    const char *pack_dir;        /* --pack (required by Strata) */
+    const char *native_gguf;     /* --native: first shard (required; selects the engine and supplies text metadata) */
     const char *ple_gguf;        /* --ple-gguf */
     const char *expert_profile;  /* --expert-profile */
     int expert_cache;            /* --expert-cache: slots, or AUTO */
@@ -109,13 +111,13 @@ typedef struct {
     int max_context;             /* --max-context */
     const char *kv;              /* --kv: "fp16" or "int8" */
     int kv_resident;             /* --kv-resident */
-    const char *mmproj;          /* vision encoder model; non-NULL also enables --vision */
+    const char *mmproj;          /* Qwen vision encoder model; non-NULL also enables --vision */
     int vram_reserve_mib;        /* --vram-reserve-mib */
     double pcie_frac;            /* --pcie-frac */
     int pool_workers;            /* --pool-workers */
     int prompt_cache;            /* --prompt-cache: checkpoints kept per conversation */
-    /* Further Strata flags, argv style, appended after the fields above (step 1
-     * only: the pinned baseline's --adapt-swaps 0 and the like). */
+    /* Further arguments in the selected engine's own flag names, argv style,
+     * appended after the flags from the fields above. */
     const char *const *extra_args;
     int n_extra_args;
 } renza_engine_options;
@@ -123,12 +125,11 @@ typedef struct {
 /* Sets every numeric field to RENZA_OPTION_DEFAULT and every pointer to NULL. */
 void renza_engine_options_init(renza_engine_options *opt);
 
-/* Loads the model and allocates everything that outlives a request (weights,
- * expert cache and pool, drafter, prompt path, verifier).  On RENZA_OK *out
- * is the engine; otherwise *out is NULL.  Errors: RENZA_ERROR for missing or
- * inconsistent options and for any load failure (the message says which).
- * One engine per process: once an open has reached the engine (past the
- * check of the options above), every later open fails, even after
+/* Loads the model with the engine selected by the native GGUF's architecture.
+ * On RENZA_OK *out is the engine; otherwise *out is NULL.  Errors: RENZA_ERROR
+ * for missing or inconsistent options and for any load failure (the message
+ * says which).  One engine per process.  For Strata, once an open has reached
+ * the engine (past adapter validation), every later open fails, even after
  * renza_engine_close. */
 int renza_engine_open(renza_engine **out, const renza_engine_options *opt,
                       char *err, size_t errlen);
@@ -138,7 +139,7 @@ void renza_engine_close(renza_engine *e);
 /* Queries: fixed after open, valid on a dead engine. */
 renza_model_family renza_engine_model_family(const renza_engine *e);
 /* Stable id of the model variant, a cache-compatibility key (ds4's variant
- * numbering: 5 is Qwen3.8 Flash Next). */
+ * numbering: 4 is DeepSeek V4.1 Flash, 5 is Qwen3.8 Flash Next). */
 int renza_engine_model_id(const renza_engine *e);
 /* Display name of the loaded model; owned by the engine. */
 const char *renza_engine_model_name(const renza_engine *e);
@@ -150,10 +151,12 @@ int renza_engine_layer_count(const renza_engine *e);
 int renza_engine_prefill_chunk(const renza_engine *e);
 /* The most tokens one renza_session_decode can return; for logging. */
 int renza_engine_spec(const renza_engine *e);
-/* True when the engine takes images (mmproj given, or --vision among
- * extra_args): sessions accept image rows.  renza_engine_vision_encode_memory
- * needs the in-process encoder, opened only from the mmproj (RENZA_ERROR with
- * --vision alone). */
+/* True when sessions accept image rows.  For Strata, mmproj or --vision in
+ * extra_args enables this, but renza_engine_vision_encode_memory also needs
+ * the in-process encoder opened from the mmproj (RENZA_ERROR with --vision
+ * alone).  DeepSeek V4.1 uses the tower in the pack unless disabled with
+ * --vision off in extra_args; false when the pack has no tower or it did not
+ * load. */
 bool renza_engine_has_vision(const renza_engine *e);
 
 /* Pure helpers.  Allocation failure exits the process, as in ds4. */
@@ -164,9 +167,8 @@ void renza_tokens_free(renza_tokens *tv);
 void renza_tokens_copy(renza_tokens *dst, const renza_tokens *src);
 bool renza_tokens_starts_with(const renza_tokens *tokens, const renza_tokens *prefix);
 
-/* Tokenizes rendered chat text (special tokens such as <|im_start|> are
- * parsed as such) and APPENDS the ids to out.  len is in bytes; the text may
- * contain NULs. */
+/* Tokenizes rendered chat text, recognizing the model's special tokens, and
+ * APPENDS the ids to out.  len is in bytes; the text may contain NULs. */
 void renza_engine_tokenize_chat(const renza_engine *e, const char *text, size_t len,
                                 renza_tokens *out);
 /* The bytes of one token; the caller frees the result.  *len (when non-NULL)
@@ -175,8 +177,8 @@ char *renza_engine_token_text(const renza_engine *e, int token, size_t *len);
 int renza_engine_token_eos(const renza_engine *e);
 int renza_engine_token_user(const renza_engine *e);
 int renza_engine_token_assistant(const renza_engine *e);
-/* True when generation stops at token under mode: end of turn or of text,
- * and <think> / </think> when mode has thinking off. */
+/* True at EOS (also <|endoftext|> for Qwen) and at <think> / </think> when
+ * mode has thinking off. */
 bool renza_engine_token_is_stop(const renza_engine *e, int token, renza_think_mode mode);
 
 /* Pure helpers. */
@@ -189,10 +191,10 @@ bool renza_think_mode_parse_level(const char *text, renza_think_mode *out);
 /* "none", "high", "max", "low", "medium", or the level's digits.  The level
  * string is thread-local and valid until the next call on the thread. */
 const char *renza_think_mode_name(renza_think_mode mode);
-/* The smallest context in which RENZA_THINK_MAX is kept. */
+/* The smallest context in which Qwen keeps RENZA_THINK_MAX. */
 uint32_t renza_think_max_min_context(void);
-/* The mode actually used for a session of ctx_size tokens: MAX becomes HIGH
- * below renza_think_max_min_context(). */
+/* Qwen lowers MAX to HIGH below renza_think_max_min_context(); DeepSeek V4.1
+ * keeps MAX at any context size. */
 renza_think_mode renza_think_mode_for_context(renza_think_mode mode, int ctx_size,
                                               renza_model_family family);
 /* The reasoning-effort system instruction the family's chat template adds
@@ -202,10 +204,11 @@ const char *renza_think_effort_text(renza_think_mode mode, renza_model_family fa
 /* One encoded image.  rows is token_count x embd_dim floats, row-major,
  * heap memory owned by the embedding and released with free() by
  * renza_vision_embedding_free (so a copy made with malloc is also an
- * embedding).  grid_width x grid_height == token_count: the merged patch
- * grid, which gives the rows their M-RoPE positions.  fingerprint
- * identifies the image for the session's prefix checks; key is the 64-bit
- * identity the engine's conversation cache matches on. */
+ * embedding).  grid_width x grid_height is the merged patch grid.  For Qwen
+ * it equals token_count and supplies Strata's M-RoPE positions.  DeepSeek V4.1
+ * includes marker rows in token_count, so it is grid_height * (grid_width + 1)
+ * + 2.  fingerprint identifies the image for the session's prefix checks; key
+ * is the 64-bit identity Strata's conversation cache matches on. */
 typedef struct {
     float *rows;
     uint32_t token_count;
@@ -229,10 +232,12 @@ typedef struct {
 int renza_engine_vision_encode_memory(renza_engine *e, const uint8_t *encoded,
                                       size_t encoded_len, renza_vision_embedding *out,
                                       char *err, size_t errlen);
-/* Appends the image's tokens to prompt (vision start, token_count image
- * pads, vision end) and MOVES the embedding into *span (token_start set to
- * the first pad), zeroing *embedding.  Precondition: has_vision.  On error
- * prompt, *span and *embedding are unchanged. */
+/* Appends the image's tokens to prompt and MOVES the embedding into *span
+ * (token_start set to the first image row), zeroing *embedding.  Qwen appends
+ * vision start, token_count image pads, vision end; DeepSeek V4.1 appends
+ * token_count copies of its image token, including for the marker rows.
+ * Precondition: has_vision.
+ * On error prompt, *span and *embedding are unchanged. */
 int renza_prompt_append_vision(const renza_engine *e, renza_tokens *prompt,
                                renza_vision_span *span, renza_vision_embedding *embedding,
                                char *err, size_t errlen);
@@ -283,18 +288,17 @@ void renza_session_free(renza_session *s);
  * live state, else one of its checkpoints) and reads the rest; how much it
  * resumed from is renza_session_reused afterwards.  sync(p1) followed by
  * sync(p2), p2 extending p1, ends with the same tokens as sync(p2), not
- * always the same numbers: the engine reads the tail through decode windows
- * or batched depending on where it resumes.  With Strata's prompt cache off
- * (--prompt-cache 0) the engine keeps no state from one sync to the next:
- * every sync reads from 0.
+ * always the same numbers: Strata reads the tail through decode windows or
+ * batched depending on where it resumes.  With Strata's prompt cache off
+ * (--prompt-cache 0) every sync reads from 0.
  * Preconditions: 1 <= prompt->len < ctx; every id in the vocabulary.
  * RENZA_OK: tokens == prompt, pos == prompt->len, checkpoint_valid, and the
  * next decode may pass RENZA_TOKEN_NONE.  RENZA_INTERRUPTED: tokens is the
  * prefix of prompt the state holds (possibly empty), the session keeps only
  * the images wholly inside that prefix, and checkpoint_valid is true only
- * when the engine keeps that prefix as its state (it stopped between two
- * chunks, prompt cache on), so that a sync extending it continues from
- * there; decode needs another sync first.
+ * when the engine keeps that prefix as its state (for Strata, this requires
+ * the prompt cache), so that a sync extending it continues from there;
+ * decode needs another sync first.
  * RENZA_ERROR: a refused request (precondition) leaves the session as it
  * was; a failure while reading invalidates it.  RENZA_ENGINE_DEAD. */
 int renza_session_sync(renza_session *s, const renza_tokens *prompt,
@@ -321,13 +325,13 @@ int renza_session_reused(const renza_session *s);
  * only when the engine drafts (MTP, suffix drafts; renza_engine_spec bounds
  * it); the cancel callback is not polled.  Preconditions: checkpoint_valid;
  * budget >= 1, cap >= 1; room in ctx: with q the position the call reads
- * first (pos for a fed token, pos - 1 for RENZA_TOKEN_NONE, the prompt's last
- * token), the call is refused when q + 2 > ctx, and when
- * q + renza_engine_spec > ctx the window holds the fed token alone (n is 1).
- * A token >= 0 right after a sync: the engine reads the prompt's last token
- * in the first window, so the call syncs prompt + token and decodes from
- * there; same tokens, but it reads again what the engine did not keep (all
- * of it with the prompt cache off), with no progress or cancel callback.
+ * first (pos for a fed token, pos - 1 for RENZA_TOKEN_NONE), the call is
+ * refused when q + 2 > ctx, and when q + renza_engine_spec > ctx the window
+ * holds the fed token alone (n is 1).
+ * Strata reads the prompt's last token in the first window.  For a token >= 0
+ * right after a sync, Strata syncs prompt + token and decodes from there;
+ * same tokens, but it reads again what it did not keep (all of it with the
+ * prompt cache off), with no progress or cancel callback.
  * Errors (negative): RENZA_ERROR (a refused call leaves the session as it
  * was; a failure invalidates it), RENZA_ENGINE_DEAD. */
 int renza_session_decode(renza_session *s, int token, const renza_sampling *sampling,
@@ -335,9 +339,10 @@ int renza_session_decode(renza_session *s, int token, const renza_sampling *samp
 
 /* Truncates tokens to pos (no-op when pos >= renza_session_pos(s)); a
  * negative pos is 0.
- * The engine cannot restore its state to an earlier position in place, so
- * checkpoint_valid becomes false: the next sync of a prompt starting with
- * the kept tokens rebuilds the state (from the engine's nearest checkpoint).
+ * Keeps the token prefix, restoring the engine state in place where possible.
+ * Otherwise (always for a Strata rewind that truncates tokens), checkpoint_valid
+ * becomes false: the next sync of a prompt starting with the kept tokens
+ * rebuilds the state.
  * Images not wholly below pos are dropped. */
 void renza_session_rewind(renza_session *s, int pos);
 /* Empties the session: tokens empty, pos 0, no images, checkpoint_valid
@@ -345,33 +350,32 @@ void renza_session_rewind(renza_session *s, int pos);
 void renza_session_invalidate(renza_session *s);
 
 /* Saved sessions, for a disk cache of conversations (the server's KV
- * store).  A saved session is the engine's whole state for tokens (with its
- * deepest checkpoint), bound to the model files and the engine settings that
- * give the state its meaning; Strata's is its session file (STRSESS v1).
+ * store).  A saved session is the engine's state for tokens, bound to the
+ * model files and engine settings that give the state its meaning; Strata's
+ * is its session file (STRSESS v1).
  * Not from a callback.
  *
  * Writes the session's state to a new file at path (replacing one there).
  * Available only when checkpoint_valid, which a progress callback never
- * sees: RENZA_UNAVAILABLE otherwise and with the prompt cache off (no file
- * is written).  The state saved is the live end of a completed request:
- * the engine ends the request in flight first, as the next sync would.  The
- * session continues with the same tokens; the next decode starts a new
- * request from the saved state, as a decode that feeds a token right after
- * a sync does.  Errors: RENZA_ERROR (a session holding images; the engine
- * refused or failed to write the file: path holds no new saved session, and
- * the session continues as for RENZA_OK), RENZA_ENGINE_DEAD. */
+ * sees: RENZA_UNAVAILABLE otherwise (also with Strata's prompt cache off);
+ * no file is written.  Strata ends the request in flight first, as the next
+ * sync would.  The session continues with the same tokens; on Strata the
+ * next decode starts a new request as a decode that feeds a token right
+ * after a sync does.  Errors: RENZA_ERROR (a session holding images; the
+ * engine refused or failed to write the file: path holds no new saved
+ * session, and the session continues as for RENZA_OK), RENZA_ENGINE_DEAD. */
 int renza_session_save(renza_session *s, const char *path, char *err, size_t errlen);
-/* Replaces the session's state with a saved one: the bytes bytes at fp's
+/* Replaces the session's state with a saved one: bytes bytes at fp's
  * position, as renza_session_save wrote them.  On RENZA_OK tokens are the
  * saved ones, no images, checkpoint_valid; fp is just past the bytes; the
  * next decode may pass RENZA_TOKEN_NONE only when the save followed a sync.
- * The whole file is checked before the state is touched: one saved with
- * another model or engine configuration, corrupt, or longer than this
- * session holds is refused.  Errors (RENZA_ERROR, fp's position
- * unspecified): a refusal or a read failure leaves the session as it was; a
- * transfer that failed after the state was touched invalidates the session
- * (the engine stays usable).  RENZA_ENGINE_DEAD only when the engine was or
- * went dead (a device fault). */
+ * Up-front checks refuse a file saved with another model or engine
+ * configuration, corruption found before transfer, or a history too long for
+ * the session.  Errors (RENZA_ERROR, fp's position unspecified): a refusal
+ * or read failure before touching the state leaves the session as it was.
+ * A failure after touching the state, including corruption found during
+ * transfer, invalidates the session (the engine stays usable).
+ * RENZA_ENGINE_DEAD only when the engine was or went dead (a device fault). */
 int renza_session_load(renza_session *s, FILE *fp, uint64_t bytes, char *err, size_t errlen);
 
 /* Read-only queries. */
@@ -391,6 +395,10 @@ bool renza_session_checkpoint_valid(const renza_session *s);
 /* One callback each; NULL clears it.  They stay set until changed. */
 void renza_session_set_progress(renza_session *s, renza_progress_fn fn, void *ud);
 void renza_session_set_cancel(renza_session *s, renza_cancel_fn fn, void *ud);
+/* UI-only progress, called inside sync like the progress callback.  It may
+ * report inside a prompt chunk: done is not a point the state holds or can
+ * be kept at.  Strata makes no such reports. */
+void renza_session_set_display_progress(renza_session *s, renza_progress_fn fn, void *ud);
 
 /* Vision identity, pure on the session's spans; the caller checks the token
  * prefix separately.  A session whose checkpoint is not valid never matches.

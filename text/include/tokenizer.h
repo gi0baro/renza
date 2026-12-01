@@ -6,9 +6,13 @@
 
 typedef struct renza_vocab renza_vocab;
 
-/* The qwen35 tokenizer.  Token strings and merge keys borrow the GGUF mapping;
- * it must outlive vocab.  NULL with err set on invalid tokenizer metadata. */
-renza_vocab *renza_vocab_create(const renza_model *model, char *err, size_t errlen);
+/* Returns 0 for an unsupported architecture. On success, architecture (if
+ * non-NULL) receives the canonical name in static storage. */
+renza_model_family renza_gguf_family(const renza_model *model, const char **architecture);
+/* Token strings and merge keys borrow the GGUF mapping; it must outlive vocab.
+ * NULL with err set on unsupported family or invalid tokenizer metadata. */
+renza_vocab *renza_vocab_create(const renza_model *model, renza_model_family family,
+                               char *err, size_t errlen);
 void renza_vocab_free(renza_vocab *vocab);
 int renza_vocab_size(const renza_vocab *vocab);
 

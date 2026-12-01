@@ -4,7 +4,7 @@
 # ///
 """Build renza's pack for Swift 1.5 Qwen3.8-Flash-Next GSQ-RCO IQ3_S from the model's GGUF shards.
 
-    uv run tools/iq_pack.py --gguf <model>-00001-of-00002.gguf --out <pack>
+    uv run tools/qwen/iq_pack.py --gguf <model>-00001-of-00002.gguf --out <pack>
 
 The engine reads the experts and every quantized dense tensor from the GGUF itself (--native); the pack holds:
 

@@ -3,8 +3,8 @@
 # ///
 """Fetch and verify renza's MTP block from the pinned Qwen BF16 checkpoint.
 
-    uv run tools/mtp_fetch.py fetch --out DIR
-    uv run tools/mtp_fetch.py verify --out DIR
+    uv run tools/qwen/mtp_fetch.py fetch --out DIR
+    uv run tools/qwen/mtp_fetch.py verify --out DIR
 
 Safetensors headers locate the 31 MTP tensors across 28 shards, so HTTP range reads
 avoid downloading the whole checkpoint. Each range must return HTTP 206 with the

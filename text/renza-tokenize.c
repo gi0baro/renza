@@ -55,7 +55,8 @@ int main(int argc, char **argv) {
     char err[256];
     renza_model model;
     if (!renza_model_open(&model, argv[1], err, sizeof(err))) renza_die(err);
-    renza_vocab *vocab = renza_vocab_create(&model, err, sizeof(err));
+    const renza_model_family family = renza_gguf_family(&model, NULL);
+    renza_vocab *vocab = renza_vocab_create(&model, family, err, sizeof(err));
     if (!vocab) renza_die(err);
     size_t len;
     char *input = read_stdin(&len);

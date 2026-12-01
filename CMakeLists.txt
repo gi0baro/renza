@@ -27,6 +27,7 @@ set(STRATA_BUILD_CONVERSATION_TESTS ${RENZA_BUILD_STRATA_TESTS})
 
 # Child directories snapshot the original C flags here, before ds4's overrides below.
 add_subdirectory(engine/strata engine/strata EXCLUDE_FROM_ALL)
+add_subdirectory(engine/maya-ds41 engine/maya-ds41 EXCLUDE_FROM_ALL)
 
 # Strata's CPU tests renza runs; their executables are EXCLUDE_FROM_ALL: a setup test builds them first.
 set(strata_cpu_tests
@@ -119,7 +120,7 @@ add_library(renza_server STATIC
     server/ds4_kvstore.c
     server/rax.c
     engine/stub/ds4_shim.c)
-# Over renza.h only: each executable links one engine, the stub or Strata's.
+# Over renza.h only: each executable links the stub or the family dispatch.
 target_include_directories(renza_server PUBLIC server ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(renza_server PRIVATE ${RENZA_C_FLAGS})
 target_link_libraries(renza_server PUBLIC m pthread)
@@ -149,25 +150,26 @@ add_test(NAME renza-stub-tests COMMAND renza-stub-tests)
 add_test(NAME renza-text-tests COMMAND renza-text-tests)
 add_test(NAME renza-shim-tests COMMAND renza-shim-tests)
 
-# renza.h over Strata's engine (CUDA): not in the default build; the targets build by name.
-add_library(renza_engine_strata STATIC EXCLUDE_FROM_ALL engine/strata_adapter.cpp engine/renza_common.c)
-target_include_directories(renza_engine_strata PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engine)
-target_compile_features(renza_engine_strata PRIVATE cxx_std_20)
-target_compile_options(renza_engine_strata PRIVATE
+# Both CUDA engines share the family dispatch and Strata's ggml targets.
+add_library(renza_engine_cuda STATIC EXCLUDE_FROM_ALL
+    engine/renza_engine.c engine/renza_common.c engine/strata_adapter.cpp engine/maya_ds41_adapter.cpp)
+target_include_directories(renza_engine_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engine)
+target_compile_features(renza_engine_cuda PRIVATE cxx_std_20)
+target_compile_options(renza_engine_cuda PRIVATE
     "$<$<COMPILE_LANGUAGE:C>:${RENZA_C_FLAGS}>" $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
-target_link_libraries(renza_engine_strata PUBLIC strata_serve renza_text renza_vision)
+target_link_libraries(renza_engine_cuda PUBLIC strata_serve renza_maya_ds41 renza_text renza_vision)
 
 add_executable(renza-engine EXCLUDE_FROM_ALL engine/serve/serve_main.c)
 target_compile_options(renza-engine PRIVATE ${RENZA_C_FLAGS})
-target_link_libraries(renza-engine PRIVATE renza_engine_strata pthread)
+target_link_libraries(renza-engine PRIVATE renza_engine_cuda pthread)
 
 add_executable(renza EXCLUDE_FROM_ALL server/ds4_server.c)
 target_compile_options(renza PRIVATE ${RENZA_C_FLAGS})
-target_link_libraries(renza PRIVATE renza_server renza_engine_strata)
+target_link_libraries(renza PRIVATE renza_server renza_engine_cuda)
 
 add_executable(renza-strata-open-test EXCLUDE_FROM_ALL engine/strata_open_test.c)
 target_compile_options(renza-strata-open-test PRIVATE ${RENZA_C_FLAGS})
-target_link_libraries(renza-strata-open-test PRIVATE renza_engine_strata)
+target_link_libraries(renza-strata-open-test PRIVATE renza_engine_cuda)
 add_test(NAME renza-strata-open-test-build
     COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target renza-strata-open-test)
 set_tests_properties(renza-strata-open-test-build PROPERTIES FIXTURES_SETUP renza_strata_open TIMEOUT 1800)
@@ -191,16 +193,34 @@ add_test(NAME renza-tokenizer-check
         -P "${CMAKE_CURRENT_SOURCE_DIR}/text/check_tokenizer.cmake")
 set_tests_properties(renza-tokenizer-check PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP:")
 
+set(maya_src engine/maya-ds41/src)
+add_library(renza_maya_adapter_cpu STATIC
+    engine/maya_ds41_adapter.cpp
+    ${maya_src}/ds4/ds4_options.cpp ${maya_src}/ds4/ds4_round.cpp
+    ${maya_src}/spec/draft_policy.cpp ${maya_src}/spec/suffix_drafter.cpp)
+target_include_directories(renza_maya_adapter_cpu PUBLIC ${maya_src}/ds4 engine/maya-ds41/include)
+target_compile_features(renza_maya_adapter_cpu PUBLIC cxx_std_20)
+target_compile_options(renza_maya_adapter_cpu PRIVATE -Wall -Wextra)
+target_link_libraries(renza_maya_adapter_cpu PUBLIC renza_text renza_vision_image)
+
+add_executable(renza-maya-adapter-tests engine/maya_ds41_adapter_test.cpp engine/renza_common.c)
+target_compile_definitions(renza-maya-adapter-tests PRIVATE RENZA_MAYA_ADAPTER_TEST_MAIN)
+target_compile_options(renza-maya-adapter-tests PRIVATE
+    "$<$<COMPILE_LANGUAGE:C>:${RENZA_C_FLAGS}>" $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+target_link_libraries(renza-maya-adapter-tests PRIVATE renza_maya_adapter_cpu)
+add_test(NAME renza-maya-adapter-tests COMMAND renza-maya-adapter-tests)
+
 # The adapter over a fake of Strata's engine API (no CUDA); it reads the tokenizer from the native GGUF.
-add_executable(renza-adapter-tests engine/strata_adapter_test.cpp engine/strata_adapter.cpp engine/renza_common.c)
+add_executable(renza-adapter-tests engine/strata_adapter_test.cpp engine/maya_ds41_adapter_test.cpp
+    engine/renza_engine.c engine/renza_common.c engine/strata_adapter.cpp)
 target_include_directories(renza-adapter-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engine
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/strata/include ${CMAKE_CURRENT_SOURCE_DIR}/vision/include)
 target_compile_features(renza-adapter-tests PRIVATE cxx_std_20)
 target_compile_options(renza-adapter-tests PRIVATE
     "$<$<COMPILE_LANGUAGE:C>:${RENZA_C_FLAGS}>" $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
-target_link_libraries(renza-adapter-tests PRIVATE renza_text)
+target_link_libraries(renza-adapter-tests PRIVATE renza_maya_adapter_cpu)
 target_link_options(renza-adapter-tests PRIVATE
-    -Wl,--wrap=renza_engine_text_open -Wl,--wrap=renza_engine_text_close)
+    -Wl,--wrap=renza_engine_text_open_qwen4 -Wl,--wrap=renza_engine_text_close)
 add_test(NAME renza-adapter-tests COMMAND renza-adapter-tests "${RENZA_TOKENIZER_GGUF}")
 set_tests_properties(renza-adapter-tests PROPERTIES SKIP_RETURN_CODE 77)
 

@@ -818,8 +818,7 @@ typedef struct {
     float temperature;
     float top_p;
     float min_p;
-    /* Explicit client sampling wins even in thinking mode; the fixed
-     * DeepSeek-style thinking defaults apply only to omitted knobs. */
+    /* Explicit client sampling wins over the model's defaults. */
     bool temperature_set;
     bool top_p_set;
     bool min_p_set;
@@ -986,9 +985,7 @@ static const tool_schema_order *tool_schema_orders_find(const tool_schema_orders
     return idx >= 0 ? &orders->v[idx] : NULL;
 }
 
-/* The model card's sampling (Qwen3.8-Flash-Next) for the fields a request
- * leaves out: request_init sets the non-thinking values, generation
- * replaces them with the thinking ones when thinking is on. */
+/* The Qwen3.8-Flash-Next model card uses different sampling for thinking. */
 #define RENZA_DEFAULT_TOP_K 20
 #define RENZA_DEFAULT_MIN_P 0.0f
 #define RENZA_CHAT_TEMPERATURE 0.7f
@@ -1008,11 +1005,27 @@ static void request_init(request *r, req_kind kind, int max_tokens) {
     r->model_syntax = SERVER_MODEL_SYNTAX_DEEPSEEK;
     r->model = xstrdup("deepseek-v4-flash");
     r->max_tokens = max_tokens;
-    r->top_k = RENZA_DEFAULT_TOP_K;
-    r->temperature = RENZA_CHAT_TEMPERATURE;
-    r->top_p = RENZA_CHAT_TOP_P;
-    r->min_p = RENZA_DEFAULT_MIN_P;
+    r->top_k = 0;
+    r->temperature = DS4_DEFAULT_TEMPERATURE;
+    r->top_p = DS4_DEFAULT_TOP_P;
+    r->min_p = DS4_DEFAULT_MIN_P;
     r->think_mode = DS4_THINK_HIGH;
+}
+
+static void request_apply_sampling_defaults(request *r) {
+    if (r->model_syntax == SERVER_MODEL_SYNTAX_QWEN) {
+        const bool thinking = ds4_think_mode_enabled(r->think_mode);
+        if (!r->temperature_set) r->temperature = thinking ? RENZA_THINK_TEMPERATURE : RENZA_CHAT_TEMPERATURE;
+        if (!r->top_k_set) r->top_k = RENZA_DEFAULT_TOP_K;
+        if (!r->top_p_set) r->top_p = thinking ? RENZA_THINK_TOP_P : RENZA_CHAT_TOP_P;
+        if (!r->min_p_set) r->min_p = RENZA_DEFAULT_MIN_P;
+        return;
+    }
+
+    if (!r->temperature_set) r->temperature = DS4_DEFAULT_TEMPERATURE;
+    if (!r->top_k_set) r->top_k = 0;
+    if (!r->top_p_set) r->top_p = DS4_DEFAULT_TOP_P;
+    if (!r->min_p_set) r->min_p = DS4_DEFAULT_MIN_P;
 }
 
 static bool parse_ignore_eos_value(const char **p, request *r) {
@@ -3696,7 +3709,8 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
         return false;
     }
     if (!e || !s || !ds4_engine_has_vision(e)) {
-        snprintf(err, errlen, "image input requires starting ds4-server with --vision FILE");
+        snprintf(err, errlen, "image input requires a vision model: --vision FILE (Qwen) or a pack with the "
+                 "vision tower (DeepSeek)");
         return false;
     }
 
@@ -14110,16 +14124,6 @@ decode_again:
         int top_k = j->req.top_k;
         float top_p = j->req.top_p;
         float min_p = j->req.min_p;
-        if (ds4_think_mode_enabled(j->req.think_mode)) {
-            /* Thinking uses the model card's thinking sampling, but
-             * only for knobs the client left out: an explicit request value
-             * (e.g. temperature 0 from a benchmark harness) must win, or the
-             * same greedy request returns different text on every call. */
-            if (!j->req.temperature_set) temperature = RENZA_THINK_TEMPERATURE;
-            if (!j->req.top_k_set) top_k = RENZA_DEFAULT_TOP_K;
-            if (!j->req.top_p_set) top_p = RENZA_THINK_TOP_P;
-            if (!j->req.min_p_set) min_p = RENZA_DEFAULT_MIN_P;
-        }
         const bool greedy_tool_syntax = !thinking.inside && in_tool_call &&
             !dsml_decode_state_uses_payload_sampling(dsml_state);
         const float payload_temperature = temperature;
@@ -15607,6 +15611,7 @@ static void *client_main(void *arg) {
         http_error(fd, s->enable_cors, 400, err);
         goto done;
     }
+    request_apply_sampling_defaults(&req);
     if (!req.model_from_request) {
         free(req.model);
         req.model = xstrdup(server_model_id_from_engine(s->engine));
@@ -18682,16 +18687,45 @@ static void test_streaming_holds_partial_utf8(void) {
     close(sv[1]);
 }
 
-static void test_request_defaults_are_the_model_card_chat_sampling(void) {
-    request r;
-    request_init(&r, REQ_CHAT, 128);
-    TEST_ASSERT(r.think_mode == DS4_THINK_HIGH);
-    TEST_ASSERT(r.temperature == 0.7f);
-    TEST_ASSERT(r.top_p == 0.8f);
-    TEST_ASSERT(r.top_k == 20);
-    TEST_ASSERT(r.min_p == 0.0f);
-    TEST_ASSERT(!r.ignore_eos);
-    request_free(&r);
+static void test_request_sampling_defaults_by_family(void) {
+    const struct {
+        server_model_syntax syntax;
+        ds4_think_mode mode;
+        float temperature;
+        float top_p;
+        int top_k;
+        float min_p;
+    } cases[] = {
+        {SERVER_MODEL_SYNTAX_QWEN,       DS4_THINK_NONE, 0.7f, 0.8f,  20, 0.0f},
+        {SERVER_MODEL_SYNTAX_QWEN,       DS4_THINK_HIGH, 1.0f, 0.95f, 20, 0.0f},
+        {SERVER_MODEL_SYNTAX_DEEPSEEK41, DS4_THINK_NONE, 1.0f, 1.0f,   0, 0.05f},
+        {SERVER_MODEL_SYNTAX_DEEPSEEK41, DS4_THINK_MAX,  1.0f, 1.0f,   0, 0.05f},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        request r;
+        request_init(&r, REQ_CHAT, 128);
+        TEST_ASSERT(r.think_mode == DS4_THINK_HIGH);
+        TEST_ASSERT(!r.ignore_eos);
+        r.model_syntax = cases[i].syntax;
+        r.think_mode = cases[i].mode;
+        request_apply_sampling_defaults(&r);
+        TEST_ASSERT(r.temperature == cases[i].temperature);
+        TEST_ASSERT(r.top_p == cases[i].top_p);
+        TEST_ASSERT(r.top_k == cases[i].top_k);
+        TEST_ASSERT(r.min_p == cases[i].min_p);
+
+        r.temperature_set = r.top_p_set = r.top_k_set = r.min_p_set = true;
+        r.temperature = 0.0f;
+        r.top_p = 0.42f;
+        r.top_k = 7;
+        r.min_p = 0.1f;
+        request_apply_sampling_defaults(&r);
+        TEST_ASSERT(r.temperature == 0.0f);
+        TEST_ASSERT(r.top_p == 0.42f);
+        TEST_ASSERT(r.top_k == 7);
+        TEST_ASSERT(r.min_p == 0.1f);
+        request_free(&r);
+    }
 }
 
 static void test_chat_ignore_eos_contract(void) {
@@ -23674,7 +23708,7 @@ static void ds4_server_unit_tests_run(void) {
     test_slot_probe_vision_tiers();
     test_slot_routing_staleness_tiers();
     test_dispatch_routes_alien_request_to_empty_slot();
-    test_request_defaults_are_the_model_card_chat_sampling();
+    test_request_sampling_defaults_by_family();
     test_chat_ignore_eos_contract();
     test_chat_thinking_budget_parse();
     test_thinking_budget_decision();

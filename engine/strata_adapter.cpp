@@ -1,11 +1,11 @@
 // engine/strata_adapter.cpp - renza.h over Strata's engine library (strata/program/engine.hpp).
 //
-// renza_engine_open turns renza_engine_options into Strata's argv and runs Engine::open; a session is Strata's one
+// strata_engine_open turns renza_engine_options into Strata's argv and runs Engine::open; a session is Strata's one
 // Session plus renza's bookkeeping (engine/renza_common.c): the history renza.h promises, the image identities, the
 // callbacks.  Strata keeps its own state (live, checkpoints) and decides what a sync resumes from.
 // docs/work/renza-h-mapping.md is the function-by-function map.
 
-#include "renza.h"
+#include "strata_adapter.h"
 #include "renza_common.h"
 #include "renza_strata.h"
 #include "renza_vision.h"
@@ -38,7 +38,6 @@ constexpr int kPromptCacheDefault = 6;   // Strata's Options::prompt_cache
 constexpr int kVisionStart = 248053;     // <|vision_start|>
 constexpr int kVisionEnd = 248054;       // <|vision_end|>
 const char kNoEncoder[] = "no vision encoder linked (the engine takes image rows; the encoder is unit 6)";
-const char kNoEngine[] = "a test checkpoint has no engine";
 
 // renza's part of a saved session, after Strata's session file: the history's last token when Strata had not read it
 // (a save right after a sync: Strata reads a prompt's last token in the first decode window)
@@ -173,19 +172,16 @@ bool copy_to_fd(std::FILE* in, int fd, uint64_t n, std::string& why) {
     return true;
 }
 
-}  // namespace
-
-struct renza_engine {
+struct StrataEngine {
     std::unique_ptr<program::Engine> engine;
-    renza_engine_text* text = nullptr;
-    renza_vision_encoder* encoder = nullptr;
-    int prompt_cache = kPromptCacheDefault;
+    renza_vision_encoder* encoder;
+    int prompt_cache;
 };
 
-namespace {
+StrataEngine* backend(const renza_engine* e) { return static_cast<StrataEngine*>(e->backend); }
 
 struct StrataSession {
-    renza_engine* engine = nullptr;
+    StrataEngine* engine = nullptr;
     std::unique_ptr<program::Session> session;
     bool request_open = false;   // a sync opened a request that nothing has finished yet
     bool pending = false;        // a successful sync was the last call: its last prompt token is still unread
@@ -258,9 +254,7 @@ int settle_sync(renza_session* s, StrataSession& b, int status, const int* ids, 
 
 }  // namespace
 
-const renza_engine_text* renza_engine_text_of(const renza_engine* e) { return e->text; }
-
-int renza_engine_open(renza_engine** out, const renza_engine_options* opt, char* err, size_t errlen) {
+int strata_engine_open(renza_engine** out, const renza_engine_options* opt, char* err, size_t errlen) {
     if (out != nullptr) *out = nullptr;
     g_open = {};
     if (out == nullptr || opt == nullptr)
@@ -276,7 +270,7 @@ int renza_engine_open(renza_engine** out, const renza_engine_options* opt, char*
     }
     renza_engine_text* text = nullptr;
     if (opt->native_gguf != nullptr) {
-        text = renza_engine_text_open(opt->native_gguf, err, errlen);
+        text = renza_engine_text_open_qwen4(opt->native_gguf, err, errlen);
         if (text == nullptr) {
             g_open = {program::kExitFailure, false};
             return RENZA_ERROR;
@@ -324,37 +318,33 @@ int renza_engine_open(renza_engine** out, const renza_engine_options* opt, char*
         g_open = {program::kExitFailure, false};
         return RENZA_ERROR;
     }
-    renza_engine* e = new renza_engine;
-    e->engine = std::move(engine);
-    e->text = text;
-    e->encoder = encoder;
-    e->prompt_cache = resolved_prompt_cache(args);
-    *out = e;
+    StrataEngine* b = new StrataEngine{std::move(engine), encoder, resolved_prompt_cache(args)};
+    *out = new renza_engine{RENZA_MODEL_QWEN4, RENZA_MODEL_ID_QWEN4, text, b};
     return RENZA_OK;
 }
 
-void renza_engine_close(renza_engine* e) { renza_strata_engine_close(e, nullptr, 0); }
+void strata_engine_close(renza_engine* e) { renza_strata_engine_close(e, nullptr, 0); }
 
-int renza_engine_vocab_size(const renza_engine* e) { return (int) e->engine->vocab_size(); }
-int renza_engine_embd_dim(const renza_engine* e) { return (int) e->engine->embd_dim(); }
-int renza_engine_layer_count(const renza_engine* e) { return (int) e->engine->layer_count(); }
-int renza_engine_prefill_chunk(const renza_engine* e) { return (int) e->engine->prefill_chunk(); }
-int renza_engine_spec(const renza_engine* e) { return (int) e->engine->spec(); }
-bool renza_engine_has_vision(const renza_engine* e) { return e->engine->has_vision(); }
+int strata_engine_vocab_size(const renza_engine* e) { return (int) backend(e)->engine->vocab_size(); }
+int strata_engine_embd_dim(const renza_engine* e) { return (int) backend(e)->engine->embd_dim(); }
+int strata_engine_layer_count(const renza_engine* e) { return (int) backend(e)->engine->layer_count(); }
+int strata_engine_prefill_chunk(const renza_engine* e) { return (int) backend(e)->engine->prefill_chunk(); }
+int strata_engine_spec(const renza_engine* e) { return (int) backend(e)->engine->spec(); }
+bool strata_engine_has_vision(const renza_engine* e) { return backend(e)->engine->has_vision(); }
 
-int renza_engine_vision_encode_memory(renza_engine* e, const uint8_t* encoded, size_t encoded_len,
+int strata_engine_vision_encode_memory(renza_engine* e, const uint8_t* encoded, size_t encoded_len,
                                       renza_vision_embedding* out, char* err, size_t errlen) {
     std::memset(out, 0, sizeof(*out));
-    if (e->engine->dead()) {
-        set_err(err, errlen, e->engine->dead_message());
+    if (backend(e)->engine->dead()) {
+        set_err(err, errlen, backend(e)->engine->dead_message());
         return RENZA_ENGINE_DEAD;
     }
-    if (e->encoder == nullptr) {
+    if (backend(e)->encoder == nullptr) {
         set_err(err, errlen, kNoEncoder);
         return RENZA_ERROR;
     }
     renza_vision_rows rows = {};
-    if (!renza_vision_encoder_encode(e->encoder, encoded, encoded_len, &rows, err, errlen)) return RENZA_ERROR;
+    if (!renza_vision_encoder_encode(backend(e)->encoder, encoded, encoded_len, &rows, err, errlen)) return RENZA_ERROR;
     out->rows = rows.rows;
     out->token_count = rows.token_count;
     out->grid_width = rows.grid_width;
@@ -366,9 +356,9 @@ int renza_engine_vision_encode_memory(renza_engine* e, const uint8_t* encoded, s
     return RENZA_OK;
 }
 
-int renza_prompt_append_vision(const renza_engine* e, renza_tokens* prompt, renza_vision_span* span,
+int strata_prompt_append_vision(const renza_engine* e, renza_tokens* prompt, renza_vision_span* span,
                                renza_vision_embedding* embedding, char* err, size_t errlen) {
-    if (!e->engine->has_vision()) {
+    if (!backend(e)->engine->has_vision()) {
         set_err(err, errlen, "this engine was opened without vision");
         return RENZA_ERROR;
     }
@@ -386,45 +376,42 @@ int renza_prompt_append_vision(const renza_engine* e, renza_tokens* prompt, renz
     return RENZA_OK;
 }
 
-int renza_session_create(renza_session** out, renza_engine* e, int ctx_size, char* err, size_t errlen) {
+int strata_session_create(renza_session** out, renza_engine* e, int ctx_size, char* err, size_t errlen) {
     *out = nullptr;
-    if (e->engine->dead()) {
-        set_err(err, errlen, e->engine->dead_message());
+    if (backend(e)->engine->dead()) {
+        set_err(err, errlen, backend(e)->engine->dead_message());
         return RENZA_ENGINE_DEAD;
     }
     std::string error;
-    std::unique_ptr<program::Session> session = e->engine->create_session(ctx_size, error);
+    std::unique_ptr<program::Session> session = backend(e)->engine->create_session(ctx_size, error);
     if (session == nullptr) {
         set_err(err, errlen, error);
         return RENZA_ERROR;
     }
     renza_session* s = renza_session_book_new();
+    s->engine = e;
     s->ctx = ctx_size;
     StrataSession* b = new StrataSession;
-    b->engine = e;
+    b->engine = backend(e);
     b->session = std::move(session);
     s->backend = b;
     *out = s;
     return RENZA_OK;
 }
 
-void renza_session_free(renza_session* s) {
+void strata_session_free(renza_session* s) {
     if (s == nullptr) return;
     delete backend(s);   // ~Session ends an open request and drops Strata's conversation state
     renza_session_book_free(s);
 }
 
-int renza_session_sync(renza_session* s, const renza_tokens* prompt, char* err, size_t errlen) {
-    return renza_session_sync_multimodal(s, prompt, nullptr, 0, err, errlen);
+int strata_session_sync(renza_session* s, const renza_tokens* prompt, char* err, size_t errlen) {
+    return strata_session_sync_multimodal(s, prompt, nullptr, 0, err, errlen);
 }
 
-int renza_session_sync_multimodal(renza_session* s, const renza_tokens* prompt, const renza_vision_span* images,
+int strata_session_sync_multimodal(renza_session* s, const renza_tokens* prompt, const renza_vision_span* images,
                                   size_t image_count, char* err, size_t errlen) {
     StrataSession* b = backend(s);
-    if (b == nullptr) {
-        set_err(err, errlen, kNoEngine);
-        return RENZA_ERROR;
-    }
     if (b->engine->engine->dead()) {
         set_err(err, errlen, b->engine->engine->dead_message());
         return RENZA_ENGINE_DEAD;
@@ -461,13 +448,9 @@ int renza_session_sync_multimodal(renza_session* s, const renza_tokens* prompt, 
     return result;
 }
 
-int renza_session_decode(renza_session* s, int token, const renza_sampling* sampling, int budget, int* out, int cap,
+int strata_session_decode(renza_session* s, int token, const renza_sampling* sampling, int budget, int* out, int cap,
                          char* err, size_t errlen) {
     StrataSession* b = backend(s);
-    if (b == nullptr) {
-        set_err(err, errlen, kNoEngine);
-        return RENZA_ERROR;
-    }
     if (b->engine->engine->dead()) {
         set_err(err, errlen, b->engine->engine->dead_message());
         return RENZA_ENGINE_DEAD;
@@ -534,7 +517,7 @@ int renza_session_decode(renza_session* s, int token, const renza_sampling* samp
     return RENZA_ERROR;
 }
 
-void renza_session_rewind(renza_session* s, int pos) {
+void strata_session_rewind(renza_session* s, int pos) {
     if (!renza_session_book_rewind(s, pos)) return;
     StrataSession* b = backend(s);
     if (b == nullptr) return;
@@ -542,7 +525,7 @@ void renza_session_rewind(renza_session* s, int pos) {
     clear_pending(*b);
 }
 
-void renza_session_invalidate(renza_session* s) {
+void strata_session_invalidate(renza_session* s) {
     if (s == nullptr) return;
     renza_session_book_invalidate(s);
     StrataSession* b = backend(s);
@@ -552,12 +535,8 @@ void renza_session_invalidate(renza_session* s) {
     clear_pending(*b);
 }
 
-int renza_session_save(renza_session* s, const char* path, char* err, size_t errlen) {
+int strata_session_save(renza_session* s, const char* path, char* err, size_t errlen) {
     StrataSession* b = backend(s);
-    if (b == nullptr) {
-        set_err(err, errlen, kNoEngine);
-        return RENZA_ERROR;
-    }
     if (b->engine->engine->dead()) {
         set_err(err, errlen, b->engine->engine->dead_message());
         return RENZA_ENGINE_DEAD;
@@ -595,12 +574,8 @@ int renza_session_save(renza_session* s, const char* path, char* err, size_t err
     return RENZA_ERROR;
 }
 
-int renza_session_load(renza_session* s, std::FILE* fp, uint64_t bytes, char* err, size_t errlen) {
+int strata_session_load(renza_session* s, std::FILE* fp, uint64_t bytes, char* err, size_t errlen) {
     StrataSession* b = backend(s);
-    if (b == nullptr) {
-        set_err(err, errlen, kNoEngine);
-        return RENZA_ERROR;
-    }
     if (b->engine->engine->dead()) {
         set_err(err, errlen, b->engine->engine->dead_message());
         return RENZA_ENGINE_DEAD;
@@ -657,7 +632,7 @@ int renza_session_load(renza_session* s, std::FILE* fp, uint64_t bytes, char* er
         return RENZA_ERROR;
     }
     if ((int64_t) ids.size() + tail.unread >= s->ctx) {
-        renza_session_invalidate(s);
+        strata_session_invalidate(s);
         set_err(err, errlen, "the saved history does not fit this session");
         return RENZA_ERROR;
     }
@@ -674,21 +649,18 @@ int renza_strata_open_status(bool* printed) {
     return g_open.status;
 }
 
-const char* renza_strata_engine_info(const renza_engine* e) { return e->engine->info().c_str(); }
+const char* renza_strata_engine_info(const renza_engine* e) { return backend(e)->engine->info().c_str(); }
 
-int renza_strata_engine_max_context(const renza_engine* e) { return (int) e->engine->max_context(); }
+int renza_strata_engine_max_context(const renza_engine* e) { return (int) backend(e)->engine->max_context(); }
 
 bool renza_strata_token_is_eos(const renza_engine* e, int token) {
-    const std::vector<int64_t>& eos = e->engine->eos_ids();
+    const std::vector<int64_t>& eos = backend(e)->engine->eos_ids();
     return std::find(eos.begin(), eos.end(), (int64_t) token) != eos.end();
 }
 
 int renza_strata_session_finish(renza_session* s, renza_strata_request_stats* stats, char* err, size_t errlen) {
     StrataSession* b = backend(s);
-    if (b == nullptr) {
-        set_err(err, errlen, kNoEngine);
-        return RENZA_ERROR;
-    }
+    if (b == nullptr) return renza_session_no_engine(err, errlen);
     if (b->engine->engine->dead()) {
         set_err(err, errlen, b->engine->engine->dead_message());
         return RENZA_ENGINE_DEAD;
@@ -715,11 +687,13 @@ int renza_strata_session_finish(renza_session* s, renza_strata_request_stats* st
 
 int renza_strata_engine_close(renza_engine* e, char* err, size_t errlen) {
     if (e == nullptr) return RENZA_OK;
-    const int status = e->engine->close();
-    if (status != program::kOk) set_err(err, errlen, e->engine->dead_message());
+    StrataEngine* b = backend(e);
+    const int status = b->engine->close();
+    if (status != program::kOk) set_err(err, errlen, b->engine->dead_message());
     // Close Strata's CUDA state before releasing the encoder's GPU resources.
-    e->engine.reset();
-    renza_vision_encoder_close(e->encoder);
+    b->engine.reset();
+    renza_vision_encoder_close(b->encoder);
+    delete b;
     renza_engine_text_close(e->text);
     delete e;
     return status == program::kOk ? RENZA_OK : RENZA_ENGINE_DEAD;

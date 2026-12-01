@@ -274,7 +274,7 @@ static void test_raw_mode(void) {
         failures++;
         return;
     }
-    renza_vocab *vocab = renza_vocab_create(&model, err, sizeof(err));
+    renza_vocab *vocab = renza_vocab_create(&model, RENZA_MODEL_QWEN4, err, sizeof(err));
     CHECK(vocab != NULL);
     if (!vocab) {
         renza_model_close(&model);

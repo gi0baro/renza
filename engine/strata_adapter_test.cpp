@@ -1,9 +1,11 @@
 // The adapter's renza.h bookkeeping over a fake of strata/program/engine.hpp (linked instead of Strata's library):
 // the argv it builds, the history and status rules of sync / decode / rewind, the explicit end of a request.
 
+#include "gguf.h"
 #include "renza.h"
 #include "renza_common.h"
 #include "renza_strata.h"
+#include "strata_adapter.h"
 #include "renza_vision.h"
 #include "strata/program/engine.hpp"
 
@@ -79,12 +81,12 @@ Fake* fake = nullptr;
 
 extern "C" {
 
-renza_engine_text* __real_renza_engine_text_open(const char*, char*, size_t);
+renza_engine_text* __real_renza_engine_text_open_qwen4(const char*, char*, size_t);
 void __real_renza_engine_text_close(renza_engine_text*);
 
-renza_engine_text* __wrap_renza_engine_text_open(const char* path, char* err, size_t errlen) {
+renza_engine_text* __wrap_renza_engine_text_open_qwen4(const char* path, char* err, size_t errlen) {
     calls.emplace_back("text open");
-    return __real_renza_engine_text_open(path, err, errlen);
+    return __real_renza_engine_text_open_qwen4(path, err, errlen);
 }
 
 void __wrap_renza_engine_text_close(renza_engine_text* text) {
@@ -303,14 +305,14 @@ Opened open_engine(const char* const* extra, int n_extra) {
     opt.n_extra_args = n_extra;
     Opened o;
     char err[256];
-    CHECK(renza_engine_open(&o.engine, &opt, err, sizeof err) == RENZA_OK);
-    CHECK(renza_session_create(&o.session, o.engine, 32, err, sizeof err) == RENZA_OK);
+    CHECK(strata_engine_open(&o.engine, &opt, err, sizeof err) == RENZA_OK);
+    CHECK(strata_session_create(&o.session, o.engine, 32, err, sizeof err) == RENZA_OK);
     return o;
 }
 
 void close_engine(Opened& o) {
-    renza_session_free(o.session);
-    renza_engine_close(o.engine);
+    strata_session_free(o.session);
+    strata_engine_close(o.engine);
 }
 
 void test_argv() {
@@ -332,9 +334,16 @@ void test_argv() {
                                            "--expert-cache", "auto", "--prefill", "8192", "--spec-min-p",
                                            "0.69999999999999996", "--vision", "--adapt-swaps", "0"};
     CHECK(fake != nullptr && fake->argv == want);
+    CHECK(renza_engine_model_family(e) == RENZA_MODEL_QWEN4);
+    CHECK(renza_engine_model_id(e) == RENZA_MODEL_ID_QWEN4);
+    CHECK(renza_engine_vocab_size(e) == 100);
     CHECK(std::strcmp(renza_strata_engine_info(e), "fake=1") == 0);
     CHECK(renza_strata_token_is_eos(e, kEos) && !renza_strata_token_is_eos(e, kEos - 1));
     renza_engine_close(e);
+    CHECK(renza_engine_open(&e, &opt, err, sizeof err) == RENZA_ERROR && e == nullptr);
+    CHECK(std::strcmp(err, "an engine was already opened in this process") == 0);
+    bool printed = true;
+    CHECK(renza_strata_open_status(&printed) == 0 && !printed);
 }
 
 void test_vision_open_failures() {
@@ -345,32 +354,32 @@ void test_vision_open_failures() {
     renza_engine* e = nullptr;
     char err[256];
     calls.clear();
-    CHECK(renza_engine_open(&e, &opt, err, sizeof err) == RENZA_ERROR && e == nullptr);
+    CHECK(strata_engine_open(&e, &opt, err, sizeof err) == RENZA_ERROR && e == nullptr);
     CHECK(calls.empty());
 
     opt.pack_dir = "/pack";
     opt.native_gguf = "/nonexistent/native.gguf";
-    CHECK(renza_engine_open(&e, &opt, err, sizeof err) == RENZA_ERROR && e == nullptr);
+    CHECK(strata_engine_open(&e, &opt, err, sizeof err) == RENZA_ERROR && e == nullptr);
     CHECK((calls == std::vector<std::string>{"text open"}));
     opt.native_gguf = gguf;
 
     calls.clear();
     vision_open_fails = true;
-    CHECK(renza_engine_open(&e, &opt, err, sizeof err) == RENZA_ERROR && e == nullptr);
+    CHECK(strata_engine_open(&e, &opt, err, sizeof err) == RENZA_ERROR && e == nullptr);
     CHECK(std::strcmp(err, "fake vision open failure") == 0);
     CHECK((calls == std::vector<std::string>{"text open", "vision open", "text close"}));
     vision_open_fails = false;
 
     calls.clear();
     ++vision_width;
-    CHECK(renza_engine_open(&e, &opt, err, sizeof err) == RENZA_ERROR && e == nullptr);
+    CHECK(strata_engine_open(&e, &opt, err, sizeof err) == RENZA_ERROR && e == nullptr);
     CHECK(std::strstr(err, "does not match native GGUF embedding width") != nullptr);
     CHECK((calls == std::vector<std::string>{"text open", "vision open", "vision close", "text close"}));
     --vision_width;
 
     calls.clear();
     engine_open_fails = true;
-    CHECK(renza_engine_open(&e, &opt, err, sizeof err) == RENZA_ERROR && e == nullptr);
+    CHECK(strata_engine_open(&e, &opt, err, sizeof err) == RENZA_ERROR && e == nullptr);
     CHECK(std::strcmp(err, "fake engine open failure") == 0);
     CHECK((calls == std::vector<std::string>{"text open", "vision open", "engine open", "vision close", "text close"}));
     engine_open_fails = false;
@@ -391,11 +400,11 @@ void test_vision_encode() {
     char err[256];
     engine_width = (int) vision_width;
     calls.clear();
-    CHECK(renza_engine_open(&e, &opt, err, sizeof err) == RENZA_OK);
+    CHECK(strata_engine_open(&e, &opt, err, sizeof err) == RENZA_OK);
     CHECK((calls == std::vector<std::string>{"text open", "vision open", "engine open"}));
-    CHECK(renza_engine_has_vision(e));
+    CHECK(strata_engine_has_vision(e));
     renza_vision_embedding em = {};
-    CHECK(renza_engine_vision_encode_memory(e, encoded_image, sizeof(encoded_image), &em, err, sizeof err) == RENZA_OK);
+    CHECK(strata_engine_vision_encode_memory(e, encoded_image, sizeof(encoded_image), &em, err, sizeof err) == RENZA_OK);
     CHECK(em.rows == encoded_rows && em.token_count == 2 && em.grid_width == 2 && em.grid_height == 1);
     CHECK(em.key == UINT64_C(0x8786858483828180));
     for (size_t i = 0; i < sizeof(em.fingerprint); ++i) CHECK(em.fingerprint[i] == (uint8_t) (0x80 + i));
@@ -403,14 +412,14 @@ void test_vision_encode() {
 
     renza_tokens prompt = tokens_of({1});
     renza_vision_span span = {};
-    CHECK(renza_prompt_append_vision(e, &prompt, &span, &em, err, sizeof err) == RENZA_OK);
+    CHECK(strata_prompt_append_vision(e, &prompt, &span, &em, err, sizeof err) == RENZA_OK);
     CHECK(empty_embedding(em));
     CHECK((std::vector<int>(prompt.v, prompt.v + prompt.len) ==
            std::vector<int>{1, 248053, (int) program::kImagePad, (int) program::kImagePad, 248054}));
     CHECK(span.token_start == 2 && span.embedding.rows == encoded_rows);
     renza_session* s = nullptr;
-    CHECK(renza_session_create(&s, e, 32, err, sizeof err) == RENZA_OK);
-    CHECK(renza_session_sync_multimodal(s, &prompt, &span, 1, err, sizeof err) == RENZA_OK);
+    CHECK(strata_session_create(&s, e, 32, err, sizeof err) == RENZA_OK);
+    CHECK(strata_session_sync_multimodal(s, &prompt, &span, 1, err, sizeof err) == RENZA_OK);
     CHECK(fake->sync_rows.back() == want_rows && fake->sync_images.size() == 1);
     const program::ImageSpan& image = fake->sync_images.front();
     CHECK(image.start == span.token_start && image.token_count == 2 && image.grid_width == 2 &&
@@ -419,19 +428,19 @@ void test_vision_encode() {
     renza_vision_embedding_free(&span.embedding);
     CHECK(empty_embedding(span.embedding));
     renza_tokens_free(&prompt);
-    renza_session_free(s);
+    strata_session_free(s);
 
     encode_fails = true;
     em.key = 1;
-    CHECK(renza_engine_vision_encode_memory(e, encoded_image, sizeof(encoded_image), &em, err, sizeof err) == RENZA_ERROR);
+    CHECK(strata_engine_vision_encode_memory(e, encoded_image, sizeof(encoded_image), &em, err, sizeof err) == RENZA_ERROR);
     CHECK(empty_embedding(em) && std::strcmp(err, "fake encode failure") == 0);
     encode_fails = false;
     calls.clear();
     fake->dead = true;
     em.key = 1;
-    CHECK(renza_engine_vision_encode_memory(e, encoded_image, sizeof(encoded_image), &em, err, sizeof err) == RENZA_ENGINE_DEAD);
+    CHECK(strata_engine_vision_encode_memory(e, encoded_image, sizeof(encoded_image), &em, err, sizeof err) == RENZA_ENGINE_DEAD);
     CHECK(empty_embedding(em) && calls.empty());
-    renza_engine_close(e);
+    strata_engine_close(e);
     CHECK((calls == std::vector<std::string>{"engine close", "vision close", "text close"}));
     engine_width = kEmbd;
 
@@ -439,7 +448,7 @@ void test_vision_encode() {
     Opened o = open_engine(vision_only, 1);
     calls.clear();
     em.key = 1;
-    CHECK(renza_engine_vision_encode_memory(o.engine, encoded_image, sizeof(encoded_image), &em, err, sizeof err) == RENZA_ERROR);
+    CHECK(strata_engine_vision_encode_memory(o.engine, encoded_image, sizeof(encoded_image), &em, err, sizeof err) == RENZA_ERROR);
     CHECK(empty_embedding(em) && std::strstr(err, "no vision encoder linked") != nullptr && calls.empty());
     close_engine(o);
     CHECK((calls == std::vector<std::string>{"engine close", "text close"}));
@@ -466,24 +475,24 @@ void test_sync_decode() {
     fake->reused = 2;
     renza_tokens prompt = tokens_of({1, 2, 3, 4});
     char err[256];
-    CHECK(renza_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
+    CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
     CHECK((progress.done == std::vector<int>{2, 4}) && progress.pos_seen == 2);
     CHECK(history(o.session) == (std::vector<int>{1, 2, 3, 4}));
     CHECK(renza_session_checkpoint_valid(o.session) && renza_session_reused(o.session) == 2);
 
     renza_sampling sampling = {};
     int out[4];
-    CHECK(renza_session_decode(o.session, RENZA_TOKEN_NONE, &sampling, 8, out, 4, err, sizeof err) == 3);
+    CHECK(strata_session_decode(o.session, RENZA_TOKEN_NONE, &sampling, 8, out, 4, err, sizeof err) == 3);
     CHECK(fake->decode_fed.back() == program::kNoToken);
     CHECK(fake->sampling.top_p == 1.0f && fake->sampling.penalty_repeat == 1.0f && fake->sampling.top_k == 0);
     CHECK(history(o.session) == (std::vector<int>{1, 2, 3, 4, 7, 8}));
-    CHECK(renza_session_decode(o.session, RENZA_TOKEN_NONE, &sampling, 8, out, 4, err, sizeof err) == RENZA_ERROR);
-    CHECK(renza_session_decode(o.session, 9, &sampling, 8, out, 4, err, sizeof err) == 3);
+    CHECK(strata_session_decode(o.session, RENZA_TOKEN_NONE, &sampling, 8, out, 4, err, sizeof err) == RENZA_ERROR);
+    CHECK(strata_session_decode(o.session, 9, &sampling, 8, out, 4, err, sizeof err) == 3);
     CHECK(history(o.session) == (std::vector<int>{1, 2, 3, 4, 7, 8, 9, 7, 8}));
 
     // a token right after a sync: the engine syncs it as part of the prompt, then decodes with none
-    CHECK(renza_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
-    CHECK(renza_session_decode(o.session, 5, &sampling, 8, out, 4, err, sizeof err) == 3);
+    CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
+    CHECK(strata_session_decode(o.session, 5, &sampling, 8, out, 4, err, sizeof err) == 3);
     CHECK((fake->syncs.back() == std::vector<int32_t>{1, 2, 3, 4, 5}));
     CHECK(fake->decode_fed.back() == program::kNoToken);
     CHECK(history(o.session) == (std::vector<int>{1, 2, 3, 4, 5, 7, 8}));
@@ -495,8 +504,8 @@ void test_sync_decode() {
     CHECK(renza_strata_session_finish(o.session, &stats, err, sizeof err) == RENZA_ERROR);
 
     fake->decode_status = program::kInvalidated;
-    CHECK(renza_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
-    CHECK(renza_session_decode(o.session, RENZA_TOKEN_NONE, &sampling, 8, out, 4, err, sizeof err) == RENZA_ERROR);
+    CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
+    CHECK(strata_session_decode(o.session, RENZA_TOKEN_NONE, &sampling, 8, out, 4, err, sizeof err) == RENZA_ERROR);
     CHECK(!renza_session_checkpoint_valid(o.session) && renza_session_pos(o.session) == 0);
     renza_tokens_free(&prompt);
     close_engine(o);
@@ -511,19 +520,19 @@ void test_sync_results() {
         renza_strata_request_stats stats;
         fake->sync_status = program::kInterrupted;
         fake->held = 3;
-        CHECK(renza_session_sync(o.session, &prompt, err, sizeof err) == RENZA_INTERRUPTED);
+        CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_INTERRUPTED);
         CHECK(history(o.session) == (std::vector<int>{1, 2, 3}));
         CHECK(renza_session_checkpoint_valid(o.session) == !cache_off);
 
         fake->sync_status = program::kRefused;
-        CHECK(renza_session_sync(o.session, &prompt, err, sizeof err) == RENZA_ERROR);
+        CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_ERROR);
         CHECK(history(o.session) == (std::vector<int>{1, 2, 3}));
         CHECK(renza_strata_session_finish(o.session, &stats, err, sizeof err) == RENZA_OK);
-        CHECK(renza_session_sync(o.session, &prompt, err, sizeof err) == RENZA_ERROR);
+        CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_ERROR);
         CHECK(renza_strata_session_finish(o.session, &stats, err, sizeof err) == RENZA_ERROR);
 
         fake->sync_status = program::kInvalidated;
-        CHECK(renza_session_sync(o.session, &prompt, err, sizeof err) == RENZA_ERROR);
+        CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_ERROR);
         CHECK(renza_session_pos(o.session) == 0 && !renza_session_checkpoint_valid(o.session));
         CHECK(renza_strata_session_finish(o.session, &stats, err, sizeof err) == RENZA_OK);
         renza_tokens_free(&prompt);
@@ -542,26 +551,26 @@ void test_images_rewind_dead() {
     image.embedding.grid_width = 2;
     image.embedding.grid_height = 1;
     char err[256];
-    CHECK(renza_session_sync_multimodal(o.session, &prompt, &image, 1, err, sizeof err) == RENZA_OK);
+    CHECK(strata_session_sync_multimodal(o.session, &prompt, &image, 1, err, sizeof err) == RENZA_OK);
     CHECK(renza_session_has_vision_state(o.session));
     // the rows need only live for the call: a fed token re-syncs them from the adapter's copy
     std::memset(rows, 0, sizeof rows);
     renza_sampling sampling = {};
     int out[4];
-    CHECK(renza_session_decode(o.session, 4, &sampling, 8, out, 4, err, sizeof err) == 3);
+    CHECK(strata_session_decode(o.session, 4, &sampling, 8, out, 4, err, sizeof err) == 3);
     CHECK((fake->sync_rows.back() == std::vector<float>{0.5f, 1.5f, 2.5f, 3.5f}));
 
     const int finishes = fake->finishes;
-    renza_session_rewind(o.session, 2);
+    strata_session_rewind(o.session, 2);
     CHECK(fake->finishes == finishes + 1);
     CHECK(renza_session_pos(o.session) == 2 && !renza_session_checkpoint_valid(o.session));
     CHECK(!renza_session_has_vision_state(o.session));
 
-    renza_session_invalidate(o.session);
+    strata_session_invalidate(o.session);
     CHECK(fake->invalidates == 1 && renza_session_pos(o.session) == 0);
 
     fake->dead = true;
-    CHECK(renza_session_sync(o.session, &prompt, err, sizeof err) == RENZA_ENGINE_DEAD);
+    CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_ENGINE_DEAD);
     CHECK(std::strcmp(err, "fake failure") == 0);
     renza_strata_request_stats stats;
     CHECK(renza_strata_session_finish(o.session, &stats, err, sizeof err) == RENZA_ENGINE_DEAD);
@@ -598,7 +607,7 @@ std::FILE* stored(const std::vector<char>& saved) {
 int load(renza_session* s, const std::vector<char>& saved, long* end = nullptr) {
     std::FILE* f = stored(saved);
     char err[256];
-    const int status = renza_session_load(s, f, saved.size(), err, sizeof err);
+    const int status = strata_session_load(s, f, saved.size(), err, sizeof err);
     if (end != nullptr) *end = std::ftell(f);
     std::fclose(f);
     return status;
@@ -613,29 +622,29 @@ struct SaveInProgress {
 void save_in_progress(void* ud, int, int) {
     SaveInProgress* p = static_cast<SaveInProgress*>(ud);
     char err[256];
-    p->status = renza_session_save(p->session, p->path.c_str(), err, sizeof err);
+    p->status = strata_session_save(p->session, p->path.c_str(), err, sizeof err);
 }
 
 void test_save_unavailable() {
     Opened o = open_engine(nullptr, 0);
     const std::string path = temp_path("unavailable");
     char err[256];
-    CHECK(renza_session_save(o.session, path.c_str(), err, sizeof err) == RENZA_UNAVAILABLE);
+    CHECK(strata_session_save(o.session, path.c_str(), err, sizeof err) == RENZA_UNAVAILABLE);
     SaveInProgress in_progress{o.session, path};
     renza_session_set_progress(o.session, save_in_progress, &in_progress);
     renza_tokens prompt = tokens_of({1, 2, 3, 4});
-    CHECK(renza_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
+    CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
     CHECK(in_progress.status == RENZA_UNAVAILABLE);
     renza_session_set_progress(o.session, nullptr, nullptr);
-    renza_session_rewind(o.session, 2);
-    CHECK(renza_session_save(o.session, path.c_str(), err, sizeof err) == RENZA_UNAVAILABLE);
+    strata_session_rewind(o.session, 2);
+    CHECK(strata_session_save(o.session, path.c_str(), err, sizeof err) == RENZA_UNAVAILABLE);
     CHECK(fake->saves == 0 && file_bytes(path).empty());
     close_engine(o);
 
     const char* no_cache[] = {"--prompt-cache", "0"};
     o = open_engine(no_cache, 2);
-    CHECK(renza_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
-    CHECK(renza_session_save(o.session, path.c_str(), err, sizeof err) == RENZA_UNAVAILABLE);
+    CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
+    CHECK(strata_session_save(o.session, path.c_str(), err, sizeof err) == RENZA_UNAVAILABLE);
     CHECK(fake->saves == 0 && fake->request_open && file_bytes(path).empty());
     renza_tokens_free(&prompt);
     close_engine(o);
@@ -647,18 +656,18 @@ void test_save_load_round_trip() {
     renza_sampling sampling = {};
     int out[4];
     char err[256];
-    CHECK(renza_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
+    CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
     const std::string after_sync = temp_path("after-sync");
-    CHECK(renza_session_save(o.session, after_sync.c_str(), err, sizeof err) == RENZA_OK);
+    CHECK(strata_session_save(o.session, after_sync.c_str(), err, sizeof err) == RENZA_OK);
     CHECK(fake->finishes == 1 && !fake->request_open);
     CHECK(history(o.session) == (std::vector<int>{1, 2, 3, 4}) && renza_session_checkpoint_valid(o.session));
     // the save ended Strata's request: the first decode syncs the history again and reads its last token
-    CHECK(renza_session_decode(o.session, RENZA_TOKEN_NONE, &sampling, 8, out, 4, err, sizeof err) == 3);
+    CHECK(strata_session_decode(o.session, RENZA_TOKEN_NONE, &sampling, 8, out, 4, err, sizeof err) == 3);
     CHECK((fake->syncs.back() == std::vector<int32_t>{1, 2, 3, 4}) && fake->decode_fed.back() == program::kNoToken);
     CHECK(history(o.session) == (std::vector<int>{1, 2, 3, 4, 7, 8}));
     const std::string after_decode = temp_path("after-decode");
-    CHECK(renza_session_save(o.session, after_decode.c_str(), err, sizeof err) == RENZA_OK);
-    CHECK(renza_session_decode(o.session, 9, &sampling, 8, out, 4, err, sizeof err) == 3);
+    CHECK(strata_session_save(o.session, after_decode.c_str(), err, sizeof err) == RENZA_OK);
+    CHECK(strata_session_decode(o.session, 9, &sampling, 8, out, 4, err, sizeof err) == 3);
     CHECK((fake->syncs.back() == std::vector<int32_t>{1, 2, 3, 4, 7, 8, 9}));
     CHECK(history(o.session) == (std::vector<int>{1, 2, 3, 4, 7, 8, 9, 7, 8}));
 
@@ -668,14 +677,14 @@ void test_save_load_round_trip() {
     CHECK(end == (long) (sizeof kStoreHead + saved_after_sync.size()));
     CHECK((fake->live == std::vector<int32_t>{1, 2, 3}));
     CHECK(history(o.session) == (std::vector<int>{1, 2, 3, 4}) && renza_session_checkpoint_valid(o.session));
-    CHECK(renza_session_decode(o.session, RENZA_TOKEN_NONE, &sampling, 8, out, 4, err, sizeof err) == 3);
+    CHECK(strata_session_decode(o.session, RENZA_TOKEN_NONE, &sampling, 8, out, 4, err, sizeof err) == 3);
     CHECK((fake->syncs.back() == std::vector<int32_t>{1, 2, 3, 4}));
 
-    renza_session_invalidate(o.session);
+    strata_session_invalidate(o.session);
     CHECK(load(o.session, file_bytes(after_decode)) == RENZA_OK);
     CHECK(history(o.session) == (std::vector<int>{1, 2, 3, 4, 7, 8}) && renza_session_checkpoint_valid(o.session));
-    CHECK(renza_session_decode(o.session, RENZA_TOKEN_NONE, &sampling, 8, out, 4, err, sizeof err) == RENZA_ERROR);
-    CHECK(renza_session_decode(o.session, 9, &sampling, 8, out, 4, err, sizeof err) == 3);
+    CHECK(strata_session_decode(o.session, RENZA_TOKEN_NONE, &sampling, 8, out, 4, err, sizeof err) == RENZA_ERROR);
+    CHECK(strata_session_decode(o.session, 9, &sampling, 8, out, 4, err, sizeof err) == 3);
     CHECK((fake->syncs.back() == std::vector<int32_t>{1, 2, 3, 4, 7, 8, 9}));
     std::remove(after_sync.c_str());
     std::remove(after_decode.c_str());
@@ -689,18 +698,18 @@ void test_load_refused() {
     renza_sampling sampling = {};
     int out[4];
     char err[256];
-    CHECK(renza_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
+    CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
     const std::string path = temp_path("refused");
-    CHECK(renza_session_save(o.session, path.c_str(), err, sizeof err) == RENZA_OK);
+    CHECK(strata_session_save(o.session, path.c_str(), err, sizeof err) == RENZA_OK);
     const std::vector<char> saved = file_bytes(path);
     std::remove(path.c_str());
-    CHECK(renza_session_decode(o.session, RENZA_TOKEN_NONE, &sampling, 8, out, 4, err, sizeof err) == 3);
+    CHECK(strata_session_decode(o.session, RENZA_TOKEN_NONE, &sampling, 8, out, 4, err, sizeof err) == 3);
 
     fake->load_status = program::kRefused;
     fake->message = "session file: saved with another model (model fingerprint differs)";
     CHECK(load(o.session, saved) == RENZA_ERROR);
     CHECK(history(o.session) == (std::vector<int>{1, 2, 3, 4, 7, 8}) && renza_session_checkpoint_valid(o.session));
-    CHECK(renza_session_decode(o.session, 9, &sampling, 8, out, 4, err, sizeof err) == 3);
+    CHECK(strata_session_decode(o.session, 9, &sampling, 8, out, 4, err, sizeof err) == 3);
     CHECK((fake->syncs.back() == std::vector<int32_t>{1, 2, 3, 4, 7, 8, 9}));
 
     // renza's part of the file is checked before Strata reads it
@@ -714,9 +723,92 @@ void test_load_refused() {
     fake->load_status = program::kInvalidated;
     CHECK(load(o.session, saved) == RENZA_ERROR);
     CHECK(renza_session_pos(o.session) == 0 && !renza_session_checkpoint_valid(o.session));
-    CHECK(renza_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
+    CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
     renza_tokens_free(&prompt);
     close_engine(o);
+}
+
+void test_deepseek_metadata() {
+    char path[] = "/tmp/renza-deepseek-XXXXXX";
+    const int fd = mkstemp(path);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    std::FILE* fp = fdopen(fd, "wb");
+    CHECK(fp != nullptr);
+    if (fp == nullptr) {
+        close(fd);
+        unlink(path);
+        return;
+    }
+    const auto put = [fp](auto v) { CHECK(std::fwrite(&v, sizeof(v), 1, fp) == 1); };
+    const auto string = [fp, &put](const char* s) {
+        const size_t n = std::strlen(s);
+        put((uint64_t) n);
+        CHECK(std::fwrite(s, 1, n, fp) == n);
+    };
+    CHECK(std::fwrite("GGUF", 1, 4, fp) == 4);
+    put(uint32_t{3});
+    put(uint64_t{0});
+    put(uint64_t{6});
+    const char name[] = "DeepSeek metadata fixture";
+    constexpr uint32_t layers = 43;
+    constexpr uint32_t eos = 1;
+    constexpr int user = 4;
+    constexpr int assistant = 5;
+    constexpr int think_start = 6;
+    constexpr int think_end = 7;
+    const char* tokens[] = {"normal", "<｜end▁of▁sentence｜>", "<｜begin▁of▁sentence｜>", "<｜System｜>",
+                            "<｜User｜>", "<｜Assistant｜>", "<think>", "</think>", "｜DSML｜"};
+    const char* merges[] = {"n o", "no r", "nor m", "norm a", "norma l"};
+    string("general.architecture"); put(uint32_t{GGUF_VALUE_STRING}); string("deepseek41");
+    string("general.name"); put(uint32_t{GGUF_VALUE_STRING}); string(name);
+    string("deepseek41.block_count"); put(uint32_t{GGUF_VALUE_UINT32}); put(layers);
+    string("tokenizer.ggml.tokens"); put(uint32_t{GGUF_VALUE_ARRAY}); put(uint32_t{GGUF_VALUE_STRING});
+    put(uint64_t{std::size(tokens)});
+    for (const char* token : tokens) string(token);
+    string("tokenizer.ggml.merges"); put(uint32_t{GGUF_VALUE_ARRAY}); put(uint32_t{GGUF_VALUE_STRING});
+    put(uint64_t{std::size(merges)});
+    for (const char* merge : merges) string(merge);
+    string("tokenizer.ggml.eos_token_id"); put(uint32_t{GGUF_VALUE_UINT32}); put(eos);
+    CHECK(std::fclose(fp) == 0);
+
+    char err[256] = {};
+    renza_engine_options opt;
+    renza_engine_options_init(&opt);
+    opt.native_gguf = path;
+    renza_engine* opened = nullptr;
+    CHECK(renza_engine_open(&opened, &opt, err, sizeof err) == RENZA_ERROR && opened == nullptr);
+    CHECK(std::strcmp(err, "--pack is required") == 0);
+
+    renza_engine_text* text = renza_engine_text_open(path, err, sizeof err);
+    CHECK(unlink(path) == 0);
+    CHECK(text != nullptr);
+    if (text == nullptr) return;
+
+    renza_engine e{RENZA_MODEL_DEEPSEEK41, RENZA_MODEL_ID_DEEPSEEK41, text, nullptr};
+    CHECK(std::strcmp(renza_engine_model_name(&e), name) == 0);
+    CHECK(renza_engine_text_vocab_size(text) == (int) std::size(tokens));
+    CHECK(renza_engine_text_arch_u32(text, "block_count") == layers);
+    renza_tokens out = tokens_of({0});
+    const std::string chat = std::string(tokens[user]) + "normal" + tokens[think_end];
+    renza_engine_tokenize_chat(&e, chat.data(), chat.size(), &out);
+    CHECK((std::vector<int>(out.v, out.v + out.len) == std::vector<int>{0, user, 0, think_end}));
+    renza_tokens_free(&out);
+    size_t len = 0;
+    char* piece = renza_engine_token_text(&e, 0, &len);
+    CHECK(len == 6 && std::strcmp(piece, "normal") == 0);
+    std::free(piece);
+    piece = renza_engine_token_text(&e, user, &len);
+    CHECK(len == std::strlen(tokens[user]) && std::strcmp(piece, tokens[user]) == 0);
+    std::free(piece);
+    CHECK(renza_engine_token_eos(&e) == eos);
+    CHECK(renza_engine_token_user(&e) == user && renza_engine_token_assistant(&e) == assistant);
+    CHECK(renza_engine_token_is_stop(&e, eos, RENZA_THINK_HIGH));
+    CHECK(!renza_engine_token_is_stop(&e, 0, RENZA_THINK_NONE));
+    CHECK(renza_engine_token_is_stop(&e, think_start, RENZA_THINK_NONE));
+    CHECK(renza_engine_token_is_stop(&e, think_end, RENZA_THINK_NONE));
+    CHECK(!renza_engine_token_is_stop(&e, think_end, RENZA_THINK_HIGH));
+    renza_engine_text_close(text);
 }
 
 // The save / load tests say their names (renza-adapter-tests: <name>: ok).
@@ -729,6 +821,8 @@ void run(const char* name, void (*test)()) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    test_deepseek_metadata();
+    if (failures) return 1;
     gguf = argc > 1 ? argv[1] : "";
     if (std::FILE* f = std::fopen(gguf, "rb")) {
         std::fclose(f);

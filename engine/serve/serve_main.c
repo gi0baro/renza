@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "renza.h"
+#include "renza_common.h"
 #include "renza_strata.h"
 
 enum {
@@ -714,6 +715,11 @@ int main(int argc, char **argv) {
     options_from_args(argc, argv, &opt, extra, &n_extra);
     opt.extra_args = extra;
     opt.n_extra_args = n_extra;
+    if (opt.native_gguf && renza_engine_gguf_family(opt.native_gguf) == RENZA_MODEL_DEEPSEEK41) {
+        fprintf(stderr, "renza-engine serves Strata models only\n");
+        free(extra);
+        return EXIT_FAILURE;
+    }
     char err[ERR_BYTES];
     client c = {0};
     if (renza_engine_open(&c.engine, &opt, err, sizeof(err)) != RENZA_OK) {

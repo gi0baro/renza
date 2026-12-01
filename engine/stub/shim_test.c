@@ -22,10 +22,6 @@ static int failures;
 
 enum { FAKE_SPEC = 4, FAKE_CTX = 32, ACCEPTED_CAP = 17 };
 
-struct renza_engine {
-    int spec;
-};
-
 static struct {
     const char *pack_dir;
     int n_extra_args;
@@ -41,11 +37,6 @@ static struct {
     uint64_t load_bytes;
 } fake;
 
-const renza_engine_text *renza_engine_text_of(const renza_engine *e) {
-    (void)e;
-    return NULL;
-}
-
 int renza_engine_open(renza_engine **out, const renza_engine_options *opt,
                       char *err, size_t errlen) {
     (void)err;
@@ -54,7 +45,8 @@ int renza_engine_open(renza_engine **out, const renza_engine_options *opt,
     fake.n_extra_args = opt->n_extra_args;
     fake.first_extra_arg = opt->n_extra_args > 0 ? opt->extra_args[0] : NULL;
     *out = renza_xcalloc(1, sizeof(**out));
-    (*out)->spec = FAKE_SPEC;
+    (*out)->family = RENZA_MODEL_QWEN4;
+    (*out)->model_id = RENZA_MODEL_ID_QWEN4;
     return RENZA_OK;
 }
 
@@ -83,7 +75,8 @@ int renza_engine_prefill_chunk(const renza_engine *e) {
 }
 
 int renza_engine_spec(const renza_engine *e) {
-    return e->spec;
+    (void)e;
+    return FAKE_SPEC;
 }
 
 bool renza_engine_has_vision(const renza_engine *e) {

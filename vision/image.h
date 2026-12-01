@@ -4,6 +4,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define RENZA_IMAGE_MAX_ENCODED_BYTES (64u * 1024u * 1024u)
 #define RENZA_IMAGE_MAX_DIMENSION 16384u
 #define RENZA_IMAGE_MAX_PIXELS (64u * 1024u * 1024u)
@@ -42,5 +46,28 @@ int renza_image_preprocess_qwen4(renza_image_patches *out, const renza_image *im
                                  uint32_t min_image_tokens, uint32_t max_image_tokens,
                                  char *error, size_t error_cap);
 void renza_image_patches_free(renza_image_patches *patches);
+
+typedef struct {
+    uint32_t content_width;
+    uint32_t content_height;
+    uint32_t padded_width;
+    uint32_t padded_height;
+    uint32_t offset_x;
+    uint32_t offset_y;
+    uint32_t grid_width;
+    uint32_t grid_height;
+    uint32_t llm_grid_width;
+    uint32_t llm_grid_height;
+    uint32_t token_count;
+    uint8_t *rgb;
+} renza_deepseek41_image;
+
+/* The padded RGB8 canvas before the tower's normalization. The caller frees rgb. */
+int renza_image_preprocess_deepseek41(renza_deepseek41_image *out, const renza_image *image,
+                                      char *error, size_t error_cap);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -1,4 +1,4 @@
-/* Qwen35 tokenizer extracted from DwarfStar's ds4.c (MIT). */
+/* Tokenizers extracted from DwarfStar's ds4.c (MIT). */
 #include "tokenizer.h"
 #include "internal.h"
 
@@ -93,8 +93,11 @@ void renza_tokens_free(renza_tokens *tv) {
 
 struct renza_vocab {
     renza_str *token;
+    renza_model_family family;
     int n_vocab;
+    int bos_id;
     int eos_id;
+    int system_id;
     int user_id;
     int assistant_id;
     int think_start_id;
@@ -103,6 +106,7 @@ struct renza_vocab {
     int tool_call_end_id;
     int tool_response_start_id;
     int tool_response_end_id;
+    int dsml_id;
     int im_start_id;
     int im_end_id;
     int endoftext_id;
@@ -270,6 +274,36 @@ static uint64_t next_utf8_char(const char *s, uint64_t len, uint64_t pos) {
     return pos + (uint64_t)n;
 }
 
+static bool ascii_alpha(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+static bool ascii_digit(uint8_t c) {
+    return c >= '0' && c <= '9';
+}
+
+static bool ascii_space(uint8_t c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+           c == '\v' || c == '\f';
+}
+
+static bool ascii_newline(uint8_t c) {
+    return c == '\n' || c == '\r';
+}
+
+static bool joyai_ascii_punct_symbol(uint8_t c) {
+    return (c >= '!' && c <= '/') ||
+           (c >= ':' && c <= '@') ||
+           (c >= '[' && c <= '`') ||
+           (c >= '{' && c <= '~');
+}
+
+static bool utf8_is_cjk_hira_kata(uint32_t cp) {
+    return (cp >= 0x4e00 && cp <= 0x9fa5) ||
+           (cp >= 0x3040 && cp <= 0x309f) ||
+           (cp >= 0x30a0 && cp <= 0x30ff);
+}
+
 static uint32_t utf8_peek_one(const char *s, uint64_t len, uint64_t pos, uint64_t *next) {
     const uint8_t c0 = (uint8_t)s[pos];
     int n = utf8_len_from_first_byte(c0);
@@ -290,6 +324,36 @@ static uint32_t utf8_peek_one(const char *s, uint64_t len, uint64_t pos, uint64_
            ((uint32_t)((uint8_t)s[pos + 1] & 0x3f) << 12) |
            ((uint32_t)((uint8_t)s[pos + 2] & 0x3f) << 6) |
            ((uint32_t)((uint8_t)s[pos + 3] & 0x3f));
+}
+
+static bool joyai_letter_like_at(const char *s, uint64_t len, uint64_t pos) {
+    (void)len;
+    uint8_t c = (uint8_t)s[pos];
+    if (c < 128) return ascii_alpha(c);
+
+    /*
+     * The JoyAI tokenizer maps Unicode letters into a collapsed regex alphabet before
+     * applying the JoyAI pre-tokenizer.  The prompts we care about are mostly
+     * ASCII, but treating non-ASCII non-control bytes as letters preserves the
+     * useful behavior for ordinary UTF-8 text such as Italian accents.  CJK and
+     * kana are isolated by the JoyAI pre-tokenizer before the generic letter
+     * rule, below.
+     */
+    return true;
+}
+
+static uint64_t joyai_consume_letters(const char *s, uint64_t len, uint64_t pos) {
+    while (pos < len && joyai_letter_like_at(s, len, pos)) {
+        pos = next_utf8_char(s, len, pos);
+    }
+    return pos;
+}
+
+static bool joyai_cjk_at(const char *s, uint64_t len, uint64_t pos) {
+    if ((uint8_t)s[pos] < 128) return false;
+    uint64_t next = pos;
+    uint32_t cp = utf8_peek_one(s, len, pos, &next);
+    return utf8_is_cjk_hira_kata(cp);
 }
 
 static uint32_t ascii_tolower_cp(uint32_t cp) {
@@ -449,6 +513,99 @@ static void bpe_tokenize_text_qwen35(const renza_vocab *vocab, const char *text,
         bpe_emit_piece(vocab, (renza_str){ text + start, pos - start }, out);
     }
 }
+
+/*
+ * DeepSeek V4 Flash declares tokenizer.ggml.pre = "joyai-llm".  The split
+ * below mirrors the JoyAI BPE pre-tokenizer for the cases this model
+ * uses in normal text and source-code prompts:
+ *
+ *   \p{N}{1,3}
+ *   [CJK/Hiragana/Katakana]+
+ *   [P/S][A-Za-z]+
+ *   [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+ *    ?[\p{P}\p{S}]+[\r\n]*
+ *   \s*[\r\n]+
+ *   \s+(?!\S)
+ *   \s+
+ *
+ * The punctuation rule intentionally keeps trailing newlines in the same BPE
+ * word (for example ">;\n").  Splitting those newlines separately changes the
+ * token stream for code prompts and produces wrong long-context logits.
+ */
+static void bpe_tokenize_text(const renza_vocab *vocab, const char *text, uint64_t len, renza_tokens *out) {
+    if (vocab->family == RENZA_MODEL_QWEN4) {
+        bpe_tokenize_text_qwen35(vocab, text, len, out);
+        return;
+    }
+
+    uint64_t pos = 0;
+
+    while (pos < len) {
+        uint64_t start = pos;
+        uint8_t c = (uint8_t)text[pos];
+
+        if (ascii_digit(c)) {
+            int ndigits = 0;
+            while (pos < len && ascii_digit((uint8_t)text[pos]) && ndigits < 3) {
+                pos++;
+                ndigits++;
+            }
+        } else if (joyai_cjk_at(text, len, pos)) {
+            do {
+                pos = next_utf8_char(text, len, pos);
+            } while (pos < len && joyai_cjk_at(text, len, pos));
+        } else if (joyai_ascii_punct_symbol(c) &&
+                   pos + 1 < len &&
+                   ascii_alpha((uint8_t)text[pos + 1])) {
+            pos++;
+            while (pos < len && ascii_alpha((uint8_t)text[pos])) pos++;
+        } else if (joyai_letter_like_at(text, len, pos)) {
+            pos = joyai_consume_letters(text, len, pos);
+        } else if (!ascii_newline(c) &&
+                   !joyai_ascii_punct_symbol(c) &&
+                   pos + 1 < len &&
+                   joyai_letter_like_at(text, len, pos + 1)) {
+            pos++;
+            pos = joyai_consume_letters(text, len, pos);
+        } else if (c == ' ' &&
+                   pos + 1 < len &&
+                   joyai_ascii_punct_symbol((uint8_t)text[pos + 1])) {
+            pos++;
+            while (pos < len && joyai_ascii_punct_symbol((uint8_t)text[pos])) pos++;
+            while (pos < len && ascii_newline((uint8_t)text[pos])) pos++;
+        } else if (joyai_ascii_punct_symbol(c)) {
+            while (pos < len && joyai_ascii_punct_symbol((uint8_t)text[pos])) pos++;
+            while (pos < len && ascii_newline((uint8_t)text[pos])) pos++;
+        } else if (ascii_space(c)) {
+            uint64_t p = pos;
+            uint64_t last_newline_end = 0;
+            while (p < len && ascii_space((uint8_t)text[p])) {
+                uint8_t sc = (uint8_t)text[p++];
+                if (ascii_newline(sc)) last_newline_end = p;
+            }
+            if (last_newline_end) {
+                pos = last_newline_end;
+            } else if (p < len && p > pos + 1 &&
+                       (joyai_letter_like_at(text, len, p) ||
+                        joyai_ascii_punct_symbol((uint8_t)text[p]))) {
+                /*
+                 * JoyAI lets a single leading space join the following word or
+                 * punctuation run.  For "    int", the pre-tokenizer therefore emits
+                 * "   " then " int", not "    " then "int".
+                 */
+                pos = p - 1;
+            } else {
+                pos = p;
+            }
+        } else {
+            pos = next_utf8_char(text, len, pos);
+        }
+
+        if (pos == start) pos = next_utf8_char(text, len, pos);
+        bpe_emit_piece(vocab, (renza_str){ text + start, pos - start }, out);
+    }
+}
+
 static int vocab_lookup(const renza_vocab *vocab, const char *text) {
     int token = -1;
     if (!table_get(&vocab->token_to_id, text, strlen(text), &token)) return -1;
@@ -465,8 +622,10 @@ static bool lookup_required(const renza_vocab *vocab, const char *text, int *out
 
 /* Load token strings, special token ids, and merge ranks from GGUF metadata. */
 
-static bool vocab_load(renza_vocab *vocab, const renza_model *model, char *err, size_t errlen) {
+static bool vocab_load(renza_vocab *vocab, const renza_model *model, renza_model_family family,
+                       char *err, size_t errlen) {
     memset(vocab, 0, sizeof(*vocab));
+    vocab->family = family;
 
     renza_array_ref tokens;
     renza_array_ref merges;
@@ -504,23 +663,49 @@ static bool vocab_load(renza_vocab *vocab, const renza_model *model, char *err, 
         }
         table_put(&vocab->merge_rank, merge, (int)i);
     }
-    /* Qwen ChatML convention, as ds4 applies it (the metadata's bos/eos ids are
-     * not read): no BOS, <|im_end|> ends a turn, <|endoftext|> is a second stop. */
-    if (!lookup_required(vocab, "<|im_start|>", &vocab->im_start_id, err, errlen) ||
-        !lookup_required(vocab, "<|im_end|>", &vocab->im_end_id, err, errlen) ||
-        !lookup_required(vocab, "<|endoftext|>", &vocab->endoftext_id, err, errlen) ||
+    vocab->im_start_id = -1;
+    vocab->im_end_id = -1;
+    vocab->endoftext_id = -1;
+
+    if (family == RENZA_MODEL_QWEN4) {
+        /* ChatML without BOS; <|endoftext|> is the document separator and a
+         * second generation stop. */
+        if (!lookup_required(vocab, "<|im_start|>", &vocab->im_start_id, err, errlen) ||
+            !lookup_required(vocab, "<|im_end|>", &vocab->im_end_id, err, errlen) ||
+            !lookup_required(vocab, "<|endoftext|>", &vocab->endoftext_id, err, errlen)) {
+            return false;
+        }
+        vocab->bos_id = -1;
+        vocab->eos_id = vocab->im_end_id;
+        vocab->system_id = -1;
+        vocab->user_id = -1;
+        vocab->assistant_id = -1;
+        if (!lookup_required(vocab, "<think>", &vocab->think_start_id, err, errlen) ||
+            !lookup_required(vocab, "</think>", &vocab->think_end_id, err, errlen)) {
+            return false;
+        }
+        vocab->tool_call_start_id = vocab_lookup(vocab, "<tool_call>");
+        vocab->tool_call_end_id = vocab_lookup(vocab, "</tool_call>");
+        vocab->tool_response_start_id = vocab_lookup(vocab, "<tool_response>");
+        vocab->tool_response_end_id = vocab_lookup(vocab, "</tool_response>");
+        vocab->dsml_id = -1;
+        return true;
+    }
+
+    if (!lookup_required(vocab, "<｜begin▁of▁sentence｜>", &vocab->bos_id, err, errlen) ||
+        !lookup_required(vocab, "<｜end▁of▁sentence｜>", &vocab->eos_id, err, errlen) ||
+        !lookup_required(vocab, "<｜System｜>", &vocab->system_id, err, errlen) ||
+        !lookup_required(vocab, "<｜User｜>", &vocab->user_id, err, errlen) ||
+        !lookup_required(vocab, "<｜Assistant｜>", &vocab->assistant_id, err, errlen) ||
         !lookup_required(vocab, "<think>", &vocab->think_start_id, err, errlen) ||
         !lookup_required(vocab, "</think>", &vocab->think_end_id, err, errlen)) {
         return false;
     }
-    vocab->eos_id = vocab->im_end_id;
-    vocab->user_id = -1;
-    vocab->assistant_id = -1;
-    vocab->tool_call_start_id = vocab_lookup(vocab, "<tool_call>");
-    vocab->tool_call_end_id = vocab_lookup(vocab, "</tool_call>");
-    vocab->tool_response_start_id = vocab_lookup(vocab, "<tool_response>");
-    vocab->tool_response_end_id = vocab_lookup(vocab, "</tool_response>");
-    return true;
+    vocab->tool_call_start_id = -1;
+    vocab->tool_call_end_id = -1;
+    vocab->tool_response_start_id = -1;
+    vocab->tool_response_end_id = -1;
+    return lookup_required(vocab, "｜DSML｜", &vocab->dsml_id, err, errlen);
 }
 
 static bool special_token_at(const renza_vocab *vocab, const char *p, size_t remaining, int *token, size_t *len) {
@@ -528,12 +713,22 @@ static bool special_token_at(const renza_vocab *vocab, const char *p, size_t rem
         const char *text;
         int token;
     } specials[] = {
+        {"<｜begin▁of▁sentence｜>", vocab->bos_id},
+        {"<｜end▁of▁sentence｜>",   vocab->eos_id},
+        {"[gMASK]",                vocab->bos_id},
+        {"<|system|>",             vocab->system_id},
+        {"<｜System｜>",            vocab->system_id},
+        {"<｜User｜>",              vocab->user_id},
+        {"<｜Assistant｜>",         vocab->assistant_id},
+        {"<|user|>",               vocab->user_id},
+        {"<|assistant|>",          vocab->assistant_id},
         {"<think>",                vocab->think_start_id},
         {"</think>",               vocab->think_end_id},
         {"<tool_call>",            vocab->tool_call_start_id},
         {"</tool_call>",           vocab->tool_call_end_id},
         {"<tool_response>",        vocab->tool_response_start_id},
         {"</tool_response>",       vocab->tool_response_end_id},
+        {"｜DSML｜",                vocab->dsml_id},
         {"<|im_start|>",           vocab->im_start_id},
         {"<|im_end|>",             vocab->im_end_id},
         {"<|endoftext|>",          vocab->endoftext_id},
@@ -552,7 +747,7 @@ static bool special_token_at(const renza_vocab *vocab, const char *p, size_t rem
 }
 
 static void tokenize_span(const renza_vocab *vocab, const char *p, size_t n, renza_tokens *out) {
-    if (n) bpe_tokenize_text_qwen35(vocab, p, n, out);
+    if (n) bpe_tokenize_text(vocab, p, n, out);
 }
 
 static void tokenize_rendered_chat_vocab(const renza_vocab *vocab, const char *text, size_t size,
@@ -626,6 +821,15 @@ static int gpt2_codepoint_to_byte(uint32_t cp) {
     return -1;
 }
 
+static bool vocab_token_is_literal_special(renza_str s) {
+    const unsigned char bar[] = {0xef, 0xbd, 0x9c}; /* U+FF5C fullwidth vertical bar. */
+    if (s.len < sizeof(bar)) return false;
+    for (uint64_t i = 0; i + sizeof(bar) <= s.len; i++) {
+        if (!memcmp(s.ptr + i, bar, sizeof(bar))) return true;
+    }
+    return false;
+}
+
 char *renza_token_text(const renza_vocab *vocab, int token, size_t *len) {
     if (!vocab || token < 0 || token >= vocab->n_vocab) {
         if (len) *len = 0;
@@ -636,6 +840,12 @@ char *renza_token_text(const renza_vocab *vocab, int token, size_t *len) {
 
     renza_str s = vocab->token[token];
     char *out = xmalloc((size_t)s.len + 1);
+    if (vocab_token_is_literal_special(s)) {
+        memcpy(out, s.ptr, (size_t)s.len);
+        out[s.len] = '\0';
+        if (len) *len = (size_t)s.len;
+        return out;
+    }
 
     size_t n = 0;
     uint64_t pos = 0;
@@ -650,9 +860,31 @@ char *renza_token_text(const renza_vocab *vocab, int token, size_t *len) {
 }
 
 
-renza_vocab *renza_vocab_create(const renza_model *model, char *err, size_t errlen) {
+renza_model_family renza_gguf_family(const renza_model *model, const char **architecture) {
+    static const char QWEN4_ARCH[] = "qwen4exp";
+    static const char DEEPSEEK41_ARCH[] = "deepseek41";
+    renza_str arch;
+    if (!renza_model_get_string(model, "general.architecture", &arch)) return 0;
+    if (renza_str_eq(arch, (renza_str){ QWEN4_ARCH, sizeof(QWEN4_ARCH) - 1 })) {
+        if (architecture) *architecture = QWEN4_ARCH;
+        return RENZA_MODEL_QWEN4;
+    }
+    if (renza_str_eq(arch, (renza_str){ DEEPSEEK41_ARCH, sizeof(DEEPSEEK41_ARCH) - 1 })) {
+        if (architecture) *architecture = DEEPSEEK41_ARCH;
+        return RENZA_MODEL_DEEPSEEK41;
+    }
+    return 0;
+}
+
+renza_vocab *renza_vocab_create(const renza_model *model, renza_model_family family,
+                               char *err, size_t errlen) {
+    if (family != RENZA_MODEL_QWEN4 && family != RENZA_MODEL_DEEPSEEK41) {
+        renza_set_error(err, errlen, "unsupported general.architecture in the GGUF");
+        return NULL;
+    }
+
     renza_vocab *vocab = xcalloc(1, sizeof(*vocab));
-    if (vocab_load(vocab, model, err, errlen)) return vocab;
+    if (vocab_load(vocab, model, family, err, errlen)) return vocab;
     renza_vocab_free(vocab);
     return NULL;
 }
@@ -671,7 +903,7 @@ int renza_vocab_size(const renza_vocab *vocab) {
 
 void renza_tokenize_text(const renza_vocab *vocab, const char *text, size_t len,
                          renza_tokens *out) {
-    if (vocab && text) bpe_tokenize_text_qwen35(vocab, text, len, out);
+    if (vocab && text) bpe_tokenize_text(vocab, text, len, out);
 }
 
 void renza_tokenize_rendered_chat(const renza_vocab *vocab, const char *text,
@@ -693,8 +925,9 @@ int renza_token_assistant(const renza_vocab *vocab) {
 
 static bool token_is_stop(const renza_vocab *vocab, int token) {
     if (!vocab || token < 0) return false;
-    return token == vocab->eos_id ||
-           (vocab->endoftext_id >= 0 && token == vocab->endoftext_id);
+    if (token == vocab->eos_id) return true;
+    if (vocab->endoftext_id >= 0 && token == vocab->endoftext_id) return true;
+    return false;
 }
 
 static bool token_is_thinking_control(const renza_vocab *vocab, int token) {
@@ -705,6 +938,12 @@ static bool token_is_thinking_control(const renza_vocab *vocab, int token) {
 
 bool renza_token_is_stop_for_thinking(const renza_vocab *vocab, int token,
                                      bool thinking_enabled) {
-    return token_is_stop(vocab, token) ||
-           (!thinking_enabled && token_is_thinking_control(vocab, token));
+    if (token_is_stop(vocab, token)) return true;
+    /* In no-thinking mode the prompt already supplied the protocol close tag.
+     * If the model emits another thinking tag, do not print or feed it back:
+     * it is a control marker, not assistant content. */
+    if (!thinking_enabled && token_is_thinking_control(vocab, token)) {
+        return true;
+    }
+    return false;
 }

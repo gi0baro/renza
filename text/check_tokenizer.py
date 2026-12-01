@@ -31,6 +31,7 @@ GGUF_MAGIC = 0x46554747
 GGUF_VERSION = 3
 GGUF_STRING = 8
 GGUF_ARRAY = 9
+QWEN4_ARCHITECTURE = "qwen4exp"
 
 UTF8 = "utf-8"
 RAW = None
@@ -53,7 +54,7 @@ def parse_ids(text):
 
 
 def write_vocab_gguf(path, tokens, merges):
-    """A metadata-only GGUF v3 holding the two tables renza's tokenizer reads."""
+    """A metadata-only GGUF v3 holding the architecture and the two tables renza's tokenizer reads."""
     def string(value):
         data = value.encode(UTF8)
         return struct.pack("<Q", len(data)) + data
@@ -62,7 +63,9 @@ def write_vocab_gguf(path, tokens, merges):
         return (string(key) + struct.pack("<IIQ", GGUF_ARRAY, GGUF_STRING, len(values))
                 + b"".join(string(value) for value in values))
 
-    path.write_bytes(struct.pack("<IIQQ", GGUF_MAGIC, GGUF_VERSION, 0, 2)
+    path.write_bytes(struct.pack("<IIQQ", GGUF_MAGIC, GGUF_VERSION, 0, 3)
+                     + string("general.architecture") + struct.pack("<I", GGUF_STRING)
+                     + string(QWEN4_ARCHITECTURE)
                      + strings("tokenizer.ggml.tokens", tokens)
                      + strings("tokenizer.ggml.merges", merges))
 

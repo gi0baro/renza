@@ -3,20 +3,22 @@
 # ///
 """Tune renza's engine settings on this machine by measuring decode and prompt speed.
 
-    uv run tools/calibrate.py [--phase decode|prefill|both] [--dry-run] -- RENZA-COMMAND ... -- ENGINE-FLAGS ...
+    uv run tools/calibrate.py [--phase decode|prefill|both|combined] [--step NAME | --chunks A B]
+                             [--center CHUNK] [--floor CHUNK] [--log-dir DIR] [--dry-run]
+                             -- RENZA-COMMAND ... -- ENGINE-FLAGS ...
 
-The command is the full renza command line, its engine part after its own `--`. A setting is an engine flag or an
+The command is the full renza command line, its engine part after its own `--`. A setting is a flag or an
 environment variable of the engine. The tool starts the command once per measurement (the candidate's flags replaced,
 or added if absent, the rest as given; the candidate's variables set in the server's environment, the rest of the
 environment inherited), waits for /v1/models, sends greedy streamed chat completions with thinking off, and stops the
 server before the next start. URL, port and API key come from the command's --host, --port and --api-key.
 
-The settings a chosen phase tunes are removed first, the flags from the command and the variables from the inherited
-environment, so every setting is measured against the engine's own default (after an engine change, the old
-calibration is not the baseline). --phase decode tunes decode speed, prefill the time to read prompts, both (the
-default) runs decode and then prefill on the decode result.
+The settings a chosen phase tunes are reset before its base measurement, so the old calibration is not the baseline.
+--phase decode tunes decode speed, prefill the time to read prompts, both (the
+default) runs decode and then prefill on the decode result. The command's model GGUF selects the procedure by
+its general.architecture: deepseek41 runs DeepSeek's procedure; otherwise the Qwen procedure below applies.
 
-Decode phase. Steps 1-4 each change one setting in isolation: every candidate is the command with no tuned setting
+Qwen decode phase. Steps 1-4 each change one setting in isolation: every candidate is the command with no tuned setting
 plus that setting, against that command as measured in the first start (reused). A climb measures both neighbours of
 its starting value, then one step at a time in the faster direction while it improves: a step faster than the best so
 far continues; one not faster but within 2% of the best (FLAT_BAND) gets one more step, so a flat first step does not
@@ -58,7 +60,7 @@ conversation with the earlier turns and the model's own answers as history, so n
 Every start goes through the same turns, so starts compare. The warm-ups use prompts of their own. A round is the
 median over the conversations; a candidate's value is the median over its rounds.
 
-Prefill phase. Its base is the command as given with the decode result (both), or the command and the environment
+Qwen prefill phase. Its base is the command as given with the decode result (both), or the command and the environment
 as given (prefill: their decode settings stay), always without --kv-disk-dir and --kv-disk-space-mb, so no start reads
 a prompt's KV that an earlier start stored. Every start runs one warm-up prompt, then the same workload: cold prompts
 of about 8K, 32K and 128K tokens, each a fresh conversation, then one conversation that opens at about 32K tokens and
@@ -87,17 +89,58 @@ not slower; every other pick needs more than MIN_GAIN. Failed picks are removed 
 Then a fresh start of the base and one of the confirmed set, back to back: any non-identical pick in the set asks
 for more than MIN_GAIN over the base; only identical picks ask for not slower. Otherwise the result is the base.
 
+DeepSeek uses the same workloads (always three decode warm-up rounds and three measured rounds), climbs,
+combination and confirmation. Any isolated gain enters the combination; > 3% is required only in confirmation.
+The command fixes DSpark's mode: --dspark none in the engine part means off, otherwise on. Run once per mode to
+compare them. With DSpark off neither draft VRAM variable is passed; with it on a missing cap is set to 0.
+DS4_FLOW_COPY_DMA is inherited unchanged, DS4_STREAM_FORCE is removed, and every start gets --verbose with the
+reserve unchanged. The chunk is a server flag, not an engine flag.
+  Decode: reset the decode knobs, set --prefill-chunk 16384, and measure that base. With DSpark on, first climb
+  MAYA_DS4_DRAFT_VRAM from 0 by 8 through 128. Then climb --prefill-chunk from 16384 by 4096, --suffix-draft from 3
+  over 0 and 3..16 (the engine raises 1 and 2 to 3), --cpu-threads from 6 by 1 against automatic, and --pcie-frac
+  from 0.35 by 0.05 against automatic. Each climb is isolated against that base, followed by combination and
+  confirmation. The tool reports the thread results; it does not prefer fewer threads at similar speed.
+  Prefill: use the command as given (or the decode result in both), with KV disk flags removed and the chunk reset
+  to 16384. Climb only the chunk on total prompt time, then combine and confirm. The server's `chat ctx=...
+  prompt done` lines supply prompt times and new token counts.
+  --step NAME with decode or prefill runs just the named climb (the flag without its leading --, or the variable
+  name), resetting only that setting in the given command and environment, without combination or confirmation.
+  A single prefill step removes the KV disk flags too, as every prefill start does.
+  --step threads-share with decode tunes --cpu-threads and --pcie-frac together, both reset, because the best share
+  depends on the CPU lane's speed. The thread count walks from 6 with the share automatic, and fewer threads at a
+  similar speed win: up while a count is more than FLAT_BAND faster than the count before it; if 7 is not, down
+  while a count is within FLAT_BAND of the speed at 6 (always against 6, so small losses do not add up). The base
+  start, at the engine's own count, only checks the walk: the report says so when it is more than FLAT_BAND faster
+  than the count the walk compared with (6, or the count it moved up to). Then --pcie-frac climbs from 0.35 by
+  0.05, against automatic, at the walk's count and at each higher count the walk measured within FLAT_BAND of it.
+  A last table gives threads against shares; the settings line is the walk's count with the fastest share measured
+  at it, unconfirmed.
+  --phase combined measures the chunk's effect on decode speed and on prompt time together: each start runs the
+  decode workload, then the prefill one, on the given command with KV disk flags removed. Without --chunks it walks
+  around 16384 in steps of 4096: 16384 first, then outwards on each side while the last step on that side was more
+  than FLAT_BAND better than the best so far on either number (decode tok/s, total prompt time); a step that
+  improved neither ends that side. --center CHUNK starts it elsewhere and --floor CHUNK keeps it from going
+  below that chunk (defaults 16384 and the grid's 4096). With --chunks A B it walks from the smaller chunk to the
+  larger in steps of 4096, inclusive. The table marks all chunks within FLAT_BAND of both bests, without picking
+  one. In --phase both, when the phase chunks differ, the walk between them uses the confirmed decode settings other
+  than the chunk. The final settings include the chunk only if exactly one is marked; otherwise choose it from the
+  table.
+
 It prints each step's candidates (decode: every round's tok/s and the median; prefill: the total prompt ms, cold and
 later turns), what each step kept, the share PcieAuto settled on and any move of the share during a start's measured
 rounds, the confirmations, where each default comes from, the starts and the wall time, and as the last line the
-tuned settings in one line: the variables as NAME=value, `--`, then the engine flags, to use in place of any the
-command and its environment had (nothing on either side: the engine's defaults). In run-renza.sh the variables are
-exported before its `exec` and the flags go into the engine part of `args` (after its `--`). It writes no file.
+tuned settings in one line: the variables as NAME=value, any tuned server flags (DeepSeek's --prefill-chunk), `--`,
+then the engine flags. Replace the settings that were tuned; leave other settings as given. In run-renza.sh export
+variables before `exec` and put flags into `args` before or after its `--` as shown. A single step's line is its
+unconfirmed result; a standalone combined walk prints only comparisons, not a settings line. --log-dir DIR saves
+each start's whole server output in a separate file; without it, no files are written.
 --dry-run prints every command a run would start (with its variables), with its step, the prefill workload's sizes
 and an estimate of the wall time, and starts nothing: it cannot know the results, so it assumes the most starts
 (every candidate improves, except STRATA_PREFILL_CPU_SHARE=0, so that the climb of its limit is listed; leave-one-out
 starts are slower, so all picks stay for the final comparison), a share
 settled at a native pack's start-up default, and START_SECONDS, the request times and the prompt speeds below.
+The DeepSeek dry run keeps the given drafter mode, runs climbs to their farther bounds, and assumes different
+chunk optima in both (up in decode, down in prefill) to show the full walk. Dry runs never write server logs.
 """
 import argparse
 import json
@@ -107,6 +150,7 @@ import re
 import shlex
 import socket
 import statistics
+import struct
 import subprocess
 import sys
 import threading
@@ -199,6 +243,32 @@ TUNED = ("--pcie-frac", "--spec-min-p", "--pool-workers", *ADAPT_FLAGS)
 DECODE_VARIABLES = (ADAPT_FETCH, FETCH_MIN, FETCH_MARGIN)
 PREFILL_VARIABLES = (TWO_PASS, W4A8, CPU_SHARE, CPU_SHARE_MAX, NV_CHUNK)
 KV_DISK_FLAGS = ("--kv-disk-dir", "--kv-disk-space-mb")
+DSPARK, DRAFT_VRAM, DRAFT_VRAM_ALIAS = "--dspark", "MAYA_DS4_DRAFT_VRAM", "DS4_DRAFT_VRAM"
+SUFFIX, CPU_THREADS, PCIE_FRAC = "--suffix-draft", "--cpu-threads", "--pcie-frac"
+PREFILL_CHUNK, COPY_DMA = "--prefill-chunk", "DS4_FLOW_COPY_DMA"
+DS_DECODE_STEPS = (PREFILL_CHUNK, SUFFIX, CPU_THREADS, PCIE_FRAC)
+DS_CAP_VARIABLES = (DRAFT_VRAM, DRAFT_VRAM_ALIAS)
+STREAM_FORCE = "DS4_STREAM_FORCE"   # the engine's test switch for the PCIe split: never inherited by a calibration
+THREADS_SHARE = "threads-share"     # --step's name for --cpu-threads and --pcie-frac together
+DS_DRAFT_CLIMB = (0, 8, 0, 128)
+# --suffix-draft's distinct values: the engine raises 1 and 2 to 3, 0 is lookup off; no upper limit in the engine,
+# the climb stops at 16. The climb runs over their positions: from 3 (position 1), its neighbours are 0 and 4.
+DS_SUFFIX_VALUES = (0, *range(3, 17))
+DS_SUFFIX_CLIMB = (1, 1, 0, len(DS_SUFFIX_VALUES) - 1)
+DS_THREADS_CLIMB = (6, 1, 1, 16)
+DS_PCIE_CLIMB = (0.35, PCIE_STEP, 0.0, 1.0)
+DS_CHUNK_CLIMB = (16384, 4096, 256, 32768)
+DS_CLIMBS = {DRAFT_VRAM: (DS_DRAFT_CLIMB, str, False),
+             PREFILL_CHUNK: (DS_CHUNK_CLIMB, str, False),
+             SUFFIX: (DS_SUFFIX_CLIMB, lambda i: str(DS_SUFFIX_VALUES[round(i)]), False),
+             CPU_THREADS: (DS_THREADS_CLIMB, str, True),
+             PCIE_FRAC: (DS_PCIE_CLIMB, lambda v: f"{v:.2f}", True)}
+DS_WARM_UPS = 3
+DS_PROMPT_TIMING = re.compile(r"ds4-server: chat ctx=\d+\.\.\d+:(\d+).* prompt done (\d+)\.(\d{3})s$")
+DS_CPU_LANE = re.compile(r"ds4: CPU lane: (?:[^,]+, )?(\d+) threads")
+DS_CHUNK_LEND = re.compile(r"ds4: CUDA\d+ lends the prompt path .*chunks of (?:up to )?\d+ tokens")
+DS_CHUNK_FALLBACK = re.compile(r"ds4: the prompt path's buffers .*do not fit.*: chunks of \d+")
+DS_START_SECONDS = 135.0
 # --dry-run's assumptions: any count from 6 up has three smaller candidates; 0.55 is a native pack's start-up share
 DRY_RUN_WORKERS = 8
 DRY_RUN_LOG = ["strata generate: PCIe probe: (dry run) -> pcie_frac 0.55 (default 0.55)",
@@ -207,6 +277,7 @@ DRY_RUN_LOG = ["strata generate: PCIe probe: (dry run) -> pcie_frac 0.55 (defaul
                "prefill: the CPU share is ON by default for prompt chunks up to 3072 tokens"]
 DRY_RUN_GAIN = 1.1
 DRY_RUN_SLOWER = {CPU_SHARE: "0"}
+DS_DRY_CENTERS = {name.lstrip("-"): float(label(grid[0])) for name, (grid, label, _) in DS_CLIMBS.items()}
 # the estimate: a start until /v1/models answers (0.2.13 here: 111-113 s from one start's end to the next's readiness,
 # GPU session of 2026-11-10), a 128-token warm-up and a 512-token answer (fourth calibration run: 30 starts, ~70 s
 # each), the prompt speeds of 8-128K cold prompts (3000-3900 tok/s) and of 1.5-1.8K turns at 20K (700-1300 tok/s)
@@ -218,6 +289,56 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 def flag_value(args: list[str], flag: str) -> str | None:
     return args[args.index(flag) + 1] if flag in args[:-1] else None
+
+
+def gguf_architecture(path):
+    """Find general.architecture in the GGUF v3 metadata without reading the tensor table or weights."""
+    scalar_sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    string, array = 8, 9
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+
+        def unpack(fmt):
+            return struct.unpack(fmt, f.read(struct.calcsize(fmt)))
+
+        def read_string():
+            length, = unpack("<Q")
+            if length > size - f.tell():
+                raise ValueError("truncated GGUF metadata string")
+            return f.read(length)
+
+        def skip(length):
+            end = f.tell() + length
+            if end > size:
+                raise ValueError("truncated GGUF metadata")
+            f.seek(end)
+
+        def skip_value(kind, count=1, depth=0):
+            if depth > 8:
+                raise ValueError("GGUF metadata array nesting is too deep")
+            if kind in scalar_sizes:
+                skip(count * scalar_sizes[kind])
+            elif kind == string:
+                for _ in range(count):
+                    skip(*unpack("<Q"))
+            elif kind == array:
+                for _ in range(count):
+                    skip_value(*unpack("<IQ"), depth + 1)
+            else:
+                raise ValueError(f"unknown GGUF metadata type {kind}")
+
+        magic, version, _, entries = unpack("<4sIQQ")
+        if magic != b"GGUF" or version != 3:
+            raise ValueError("expected a GGUF v3 header")
+        for _ in range(entries):
+            key = read_string()
+            kind, = unpack("<I")
+            if key == b"general.architecture":
+                if kind != string:
+                    raise ValueError("general.architecture is not a string")
+                return read_string().decode("utf-8")
+            skip_value(kind)
+    raise ValueError("no general.architecture in the GGUF metadata")
 
 
 def with_flags(args: list[str], settings: dict[str, str]) -> list[str]:
@@ -321,7 +442,7 @@ def climb_step(runner, phase, base: dict, name: str, center: float, step: float,
         best = max(best, speed(measure(center)))
     sides = {d: measure(center + d) for d in (step, -step) if inside(center + d)}
     if sides:
-        direction = max(sides, key=lambda d: speed(sides[d]))
+        direction = max(sides, key=lambda d: (speed(sides[d]), d))
         climb = Climb(best)
         value, last = center + direction, sides[direction]
         while climb.goes_on(speed(last)) and inside(value + direction):
@@ -392,16 +513,24 @@ def estimated_tokens(text: str) -> int:
     return round(len(text) / CHARS_PER_TOKEN)
 
 
-class Decode:
+class Phase:
+    server_flags = ()
+
+    def command(self, settings: dict[str, str]) -> list[str]:
+        flags = flags_of(settings)
+        server_flags = {k: flags.pop(k) for k in self.server_flags if k in flags}
+        return with_flags(self.server_args, server_flags) + ["--"] + with_flags(self.engine, flags)
+
+
+class Decode(Phase):
     """The decode phase's workload and its report."""
     name = "decode"
     base_label = DEFAULT
+    start_seconds = START_SECONDS
+    warm_up_seconds, answer_seconds = WARM_UP_SECONDS, ANSWER_SECONDS
 
     def __init__(self, server_args: list[str], engine: list[str]):
         self.server_args, self.engine, self.base_settings = server_args, engine, {}
-
-    def command(self, settings: dict[str, str]) -> list[str]:
-        return self.server_args + ["--"] + with_flags(self.engine, flags_of(settings))
 
     def warm_ups(self, settings: dict[str, str], first: bool) -> int:
         warm_ups = FIRST_WARM_UPS if first else LATER_WARM_UPS
@@ -431,7 +560,7 @@ class Decode:
 
     def estimate(self, settings: dict[str, str], first: bool) -> float:
         warm_ups = self.warm_ups(settings, first) * len(WARM_UP_PROMPTS)
-        return START_SECONDS + warm_ups * WARM_UP_SECONDS + ROUNDS * len(CONVERSATIONS) * ANSWER_SECONDS
+        return self.start_seconds + warm_ups * self.warm_up_seconds + ROUNDS * len(CONVERSATIONS) * self.answer_seconds
 
     def summary(self, trial: dict) -> str:
         return f"{' '.join(f'{r:.1f}' for r in trial['rates'])} tok/s"
@@ -444,19 +573,28 @@ class Decode:
         return f"{speed(trial):.1f} tok/s"
 
 
-class Prefill:
+class DeepSeekDecode(Decode):
+    base_label = "base"                # cap 0 and chunk 16384, not the engine's defaults
+    server_flags = (PREFILL_CHUNK,)
+    start_seconds = DS_START_SECONDS
+    warm_up_seconds, answer_seconds = 4.3, 17.1  # 128 and 512 tokens at about 30 tok/s
+
+    def warm_ups(self, settings, first):
+        return DS_WARM_UPS
+
+
+class Prefill(Phase):
     """The prefill phase's workload and its report; a start's speed is 1000 / its total prompt ms."""
     name = "prefill"
     base_label = "base"
+    start_seconds = START_SECONDS
+    cold_tps, turn_tps, answer_seconds = COLD_TOKENS_PER_SECOND, TURN_TOKENS_PER_SECOND, SHORT_ANSWER_SECONDS
 
     def __init__(self, server_args: list[str], engine: list[str], base_settings: dict[str, str], workload: dict):
         self.server_args, self.engine, self.base_settings = server_args, engine, base_settings
         self.workload = workload
         self.cold = len(workload["cold"]) + 1          # the growing conversation's first turn is cold too
         self.requests = len(workload["cold"]) + len(workload["growing"])
-
-    def command(self, settings: dict[str, str]) -> list[str]:
-        return self.server_args + ["--"] + with_flags(self.engine, flags_of(settings))
 
     def run(self, server, model: str, log: list[str], settings: dict[str, str], first: bool) -> dict:
         server.chat(model, [{"role": "user", "content": self.workload["warm_up"]}], PREFILL_MAX_NEW)
@@ -468,15 +606,21 @@ class Prefill:
             history.append({"role": "assistant", "content": server.chat(model, history, PREFILL_MAX_NEW)[1]})
         return {}
 
-    def finish(self, fields: dict, log: list[str]) -> dict | None:
+    def prompt_samples(self, log):
         # the engine logs a request's prompt line when the next request starts or the server stops, so the
         # warm-up's line is the log's first and the last request's comes with the stop
-        lines = [m for line in log if (m := PROMPT_TIMING.search(line))]
-        if len(lines) != self.requests + 1:
-            print(f"      {len(lines)} prompt lines in the log for the warm-up and {self.requests} requests",
+        return [(int(m[3]), int(m[4])) for line in log if (m := PROMPT_TIMING.search(line))]
+
+    def finish(self, fields: dict, log: list[str]) -> dict | None:
+        return self.prompt_trial(self.prompt_samples(log))
+
+    def prompt_trial(self, samples, preceding=0):
+        if len(samples) != preceding + 1 + self.requests:
+            before = f" after {preceding} decode requests" if preceding else ""
+            print(f"      {len(samples)} prompt lines in the log for the warm-up and {self.requests} requests{before}",
                   flush=True)
             return None
-        read = [(int(m[3]), int(m[4])) for m in lines[1:]]
+        read = samples[preceding + 1:]
         cold, turns = read[:self.cold], read[self.cold:]
         ms = sum(t for _, t in read)
         return {"ms": ms, "speed": 1000.0 / ms, "cold": totals(cold), "turns": totals(turns), "moved": []}
@@ -496,8 +640,7 @@ class Prefill:
     def estimate(self, settings: dict[str, str], first: bool) -> float:
         cold, turns = self.tokens()
         cold += estimated_tokens(self.workload["warm_up"])
-        return (START_SECONDS + cold / COLD_TOKENS_PER_SECOND + turns / TURN_TOKENS_PER_SECOND
-                + (self.requests + 1) * SHORT_ANSWER_SECONDS)
+        return self.start_seconds + cold / self.cold_tps + turns / self.turn_tps + (self.requests + 1) * self.answer_seconds
 
     def summary(self, trial: dict) -> str:
         return f"{trial['ms']:.0f} prompt ms (cold {rate(trial['cold'])}, later turns {rate(trial['turns'])})"
@@ -509,6 +652,47 @@ class Prefill:
 
     def value(self, trial: dict) -> str:
         return f"{trial['ms']:.0f} prompt ms" if trial["ms"] is not None else "no sample"
+
+
+class DeepSeekPrefill(Prefill):
+    server_flags = (PREFILL_CHUNK,)
+    start_seconds = DS_START_SECONDS
+    cold_tps, turn_tps, answer_seconds = 1500.0, 500.0, 0.6
+
+    def prompt_samples(self, log):
+        return [(int(m[1]), int(m[2]) * 1000 + int(m[3])) for line in log if (m := DS_PROMPT_TIMING.search(line))]
+
+
+class DeepSeekCombined(DeepSeekPrefill):
+    name = "combined"
+
+    def __init__(self, server_args, engine, base_settings, workload):
+        super().__init__(server_args, engine, base_settings, workload)
+        self.decode = DeepSeekDecode(server_args, engine)
+
+    def run(self, server, model, log, settings, first):
+        fields = self.decode.run(server, model, log, settings, first)
+        super().run(server, model, log, settings, first)
+        return fields
+
+    def finish(self, fields, log):
+        decode = self.decode.finish(fields, log)
+        # The reader thread may not have drained the last decode line when prefill starts.
+        preceding = DS_WARM_UPS * len(WARM_UP_PROMPTS) + ROUNDS * len(CONVERSATIONS)
+        prefill = self.prompt_trial(self.prompt_samples(log), preceding)
+        return {"decode": decode, "prefill": prefill} if decode is not None and prefill is not None else None
+
+    def failed(self):
+        return {"decode": self.decode.failed(), "prefill": super().failed()}
+
+    def dry(self, value):
+        return {"decode": self.decode.dry(value), "prefill": super().dry(value)}
+
+    def estimate(self, settings, first):
+        return self.decode.estimate(settings, first) + super().estimate(settings, first) - self.start_seconds
+
+    def summary(self, trial):
+        return f"decode {self.decode.summary(trial['decode'])}, {super().summary(trial['prefill'])}"
 
 
 def totals(read: list[tuple[int, int]]) -> tuple[int, int]:
@@ -523,10 +707,13 @@ def rate(pair: tuple[int, int]) -> str:
 class Server:
     """Starts renza per measurement and measures it over HTTP."""
 
-    def __init__(self, url: str, api_key: str | None, env: dict[str, str]):
+    def __init__(self, url: str, api_key: str | None, env: dict[str, str], log_dir=None):
         self.url = url
         self.headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self.env = env
+        self.log_dir = log_dir
+        if log_dir is not None:
+            log_dir.mkdir(parents=True, exist_ok=True)
         self.starts = 0
         self.ready_starts = 0
 
@@ -558,6 +745,10 @@ class Server:
             proc.terminate()
             proc.wait()
             reader.join()
+            if self.log_dir is not None:
+                name = re.sub(r"[^a-zA-Z0-9_.-]+", "_", f"{step}-{label}")[:200]
+                path = self.log_dir / f"{self.starts:03d}-{name}.log"
+                path.write_text("".join(log), encoding="utf-8")
         trial = phase.finish(fields, log) if fields is not None else None
         if trial is not None:
             print(f"  [{self.starts}] {step} {label}: {phase.summary(trial)} "
@@ -631,7 +822,9 @@ class DryRun:
     """Prints commands instead of starting them. Candidates improve except DRY_RUN_SLOWER; leave-one-out starts
     are slower so every pick stays (the most starts). Adds up the estimated wall time."""
 
-    def __init__(self):
+    def __init__(self, deepseek_env=None, walk=False):
+        self.deepseek_env = deepseek_env
+        self.walk = walk
         self.starts = 0
         self.seconds: dict[str, float] = {}
         self.counts: dict[str, int] = {}
@@ -640,12 +833,21 @@ class DryRun:
         self.starts += 1
         self.seconds[phase.name] = self.seconds.get(phase.name, 0.0) + phase.estimate(settings, self.starts == 1)
         self.counts[phase.name] = self.counts.get(phase.name, 0) + 1
-        variables = [f"{k}={v}" for k, v in variables_of(settings).items()]
+        env = (self.deepseek_env or {}) | variables_of(settings)
+        variables = [f"{k}={v}" for k, v in env.items()]
         print(f"{self.starts:3d} {phase.name} {step} {label}: {shlex.join(variables + phase.command(settings))}")
         value = DRY_RUN_GAIN ** self.starts
-        if step == "leave-one-out" or any(settings.get(k) == v for k, v in DRY_RUN_SLOWER.items()):
+        slower = False
+        if self.deepseek_env is None:
+            slower = any(settings.get(k) == v for k, v in DRY_RUN_SLOWER.items())
+        elif phase.name != "combined" and step in DS_DRY_CENTERS:
+            downward = self.walk and phase.name == "prefill"
+            delta = float(label) - DS_DRY_CENTERS[step]
+            slower = delta > 0 if downward else delta < 0
+        if step == "leave-one-out" or slower:
             value = 1.0 / value
-        return phase.dry(value) | {"starts": [self.starts], "log": DRY_RUN_LOG, "settings": settings}
+        return phase.dry(value) | {"starts": [self.starts], "log": DRY_RUN_LOG if self.deepseek_env is None else [],
+                                   "settings": settings}
 
 
 def defaults(log: list[str]) -> dict[str, tuple[str | None, str]]:
@@ -777,15 +979,7 @@ def calibrate_decode(runner, phase: Decode) -> tuple[list[dict], dict, dict[str,
     if current is not base:
         picks.append(current)
 
-    combination = combine(runner, phase, base, picks)
-    if combination is None:
-        print("  combination and confirmation skipped: no step found a value faster than the default")
-        return steps, found, {}
-    steps.append(combination)
-    confirmation = confirm(runner, phase, combination)
-    steps.extend(confirmation)
-    final = confirmation[-1]
-    return steps, found, final["trials"][final["winner"]]["settings"]
+    return steps, found, finish_phase(runner, phase, steps, base, picks)
 
 
 def calibrate_prefill(runner, phase: Prefill) -> tuple[list[dict], dict, dict[str, str]]:
@@ -820,15 +1014,154 @@ def calibrate_prefill(runner, phase: Prefill) -> tuple[list[dict], dict, dict[st
     steps.append(step)
     picks = [step["trials"][step["winner"]] for step in steps if step["winner"] != DEFAULT]
 
+    return steps, found, finish_phase(runner, phase, steps, base, picks)
+
+
+def calibrate_deepseek(runner, phase, names, single):
+    began = time.monotonic()
+    base = runner.measure("base", phase.base_label, phase, phase.base_settings)
+    if speed(base) <= 0:
+        sys.exit(f"cannot calibrate DeepSeek {phase.name}: the base start gave no sample")
+    base_seconds = time.monotonic() - began
+    cap, chunk = str(DS_DRAFT_CLIMB[0]), str(DS_CHUNK_CLIMB[0])
+    chunk_line = next((line.strip() for line in reversed(base["log"])
+                       if DS_CHUNK_FALLBACK.search(line) or DS_CHUNK_LEND.search(line)), None)
+    threads = next((m[1] for line in reversed(base["log"]) if (m := DS_CPU_LANE.search(line))), None)
+    found = {DRAFT_VRAM: (cap, "reference, all drafter experts on the CPU lane"),
+             PREFILL_CHUNK: (chunk, "calibration base; server flag"),
+             SUFFIX: ("3", "engine default"),
+             CPU_THREADS: (threads, "base start's log" if threads else "automatic; no log line"),
+             PCIE_FRAC: ("automatic", "engine times the CPU and PCIe lanes")}
+    steps = []
+    for name in names:
+        grid, label, measure_center = DS_CLIMBS[name]
+        step = climb_step(runner, phase, base, name, *grid, label, measure_center=measure_center)
+        center, stride, low, high = grid
+        if name == SUFFIX:
+            step["name"] = f"{name} over {', '.join(map(str, DS_SUFFIX_VALUES))} from {label(center)}"
+        else:
+            step["name"] = f"{name} from {label(center)} by {stride} ({low}..{high})"
+        if name == PREFILL_CHUNK and chunk_line:
+            step["note"] = f"base: {chunk_line}"
+        steps.append(step)
+    steps[0]["seconds"] += base_seconds
+    found = {name: found[name] for name in names}
+    if single:
+        return steps, found, steps[0]["trials"][steps[0]["winner"]]["settings"]
+    picks = [step["trials"][step["winner"]] for step in steps if step["winner"] != DEFAULT]
+    return steps, found, finish_phase(runner, phase, steps, base, picks)
+
+
+def calibrate_threads_share(runner, phase):
+    """--cpu-threads and --pcie-frac together: the thread walk with the share automatic, then a share climb at the
+    walk's count and at each higher count it measured within FLAT_BAND of it."""
+    began = time.monotonic()
+    base = runner.measure("base", phase.base_label, phase, phase.base_settings)
+    center, stride, low, high = DS_THREADS_CLIMB
+    walked = {}
+
+    def measure(threads):
+        walked[threads] = runner.measure(CPU_THREADS.lstrip("-"), str(threads), phase,
+                                         phase.base_settings | {CPU_THREADS: str(threads)})
+        return speed(walked[threads])
+
+    start = measure(center)
+    if speed(base) <= 0 or start <= 0:
+        sys.exit(f"cannot calibrate DeepSeek threads and share: the base start or the one at {center} threads gave "
+                 "no sample")
+    count, reference = center, start
+    while count + stride <= high and (rate := measure(count + stride)) > reference * (1.0 + FLAT_BAND):
+        count, reference = count + stride, rate
+    if count == center:
+        while count - stride >= low and measure(count - stride) >= start * (1.0 - FLAT_BAND):
+            count -= stride
+    note = (f"up while more than {FLAT_BAND:.0%} faster than the count before, else down while within {FLAT_BAND:.0%} "
+            f"of the speed at {center}")
+    if speed(base) > reference * (1.0 + FLAT_BAND):
+        note += (f"; the {phase.base_label} (the engine's own count) is more than {FLAT_BAND:.0%} faster than "
+                 f"{max(count, center)}")
+    steps = [{"name": f"{CPU_THREADS} from {center} by {stride} ({low}..{high}), {PCIE_FRAC} automatic",
+              "trials": {DEFAULT: base} | {str(threads): trial for threads, trial in walked.items()},
+              "winner": str(count), "verdict": "result", "note": note, "seconds": time.monotonic() - began}]
+    grid, label, measure_center = DS_CLIMBS[PCIE_FRAC]
+    floor = speed(walked[count]) * (1.0 - FLAT_BAND)
+    for threads in sorted(n for n, trial in walked.items() if n >= count and speed(trial) >= floor):
+        step = climb_step(runner, phase, walked[threads], PCIE_FRAC, *grid, label, measure_center=measure_center)
+        steps.append(step | {"name": f"{PCIE_FRAC} from {label(grid[0])} by {grid[1]} ({grid[2]}..{grid[3]}) at "
+                                     f"{CPU_THREADS} {threads}", "base_label": "automatic", "threads": threads})
+    own = next((m[1] for line in reversed(base["log"]) if (m := DS_CPU_LANE.search(line))), None)
+    found = {CPU_THREADS: (own, "base start's log" if own else "automatic; no log line"),
+             PCIE_FRAC: ("automatic", "engine times the CPU and PCIe lanes")}
+    return steps, found, steps[1]["trials"][steps[1]["winner"]]["settings"]
+
+
+def report_threads_share(steps):
+    climbs = steps[1:]
+    shares = sorted({label for step in climbs for label in step["trials"]} - {DEFAULT})
+    print("\nthreads against the PCIe share (median tok/s)")
+    print(f"  {'threads':>7} {'automatic':>9} " + " ".join(f"{share:>5}" for share in shares))
+    for step in climbs:
+        trials = step["trials"]
+        cells = " ".join(f"{speed(trials[share]):5.1f}" if share in trials else f"{'':5}" for share in shares)
+        print(f"  {step['threads']:>7} {speed(trials[DEFAULT]):9.1f} {cells}")
+
+
+def finish_phase(runner, phase, steps, base, picks):
     combination = combine(runner, phase, base, picks)
     if combination is None:
-        print("  combination and confirmation skipped: no step found a value faster than the base")
-        return steps, found, phase.base_settings
+        print(f"  combination and confirmation skipped: no step found a value faster than the {phase.base_label}")
+        return phase.base_settings
     steps.append(combination)
     confirmation = confirm(runner, phase, combination)
     steps.extend(confirmation)
     final = confirmation[-1]
-    return steps, found, final["trials"][final["winner"]]["settings"]
+    return final["trials"][final["winner"]]["settings"]
+
+
+def walk_chunks(runner, phase, endpoints):
+    low, high = sorted(endpoints)
+    return {chunk: runner.measure("prefill-chunk", str(chunk), phase, phase.base_settings | {PREFILL_CHUNK: str(chunk)})
+            for chunk in range(low, high + 1, DS_CHUNK_CLIMB[1])}
+
+
+def walk_around(runner, phase, center, floor):
+    """Chunks from `center` outwards, by chunk, not below `floor`: a side goes on while its last step was more than
+    FLAT_BAND better than the best so far on decode speed or on prompt time."""
+    stride, high = DS_CHUNK_CLIMB[1], DS_CHUNK_CLIMB[3]
+    trials = {}
+
+    def rates(chunk):
+        trials[chunk] = runner.measure(PREFILL_CHUNK.lstrip("-"), str(chunk), phase,
+                                       phase.base_settings | {PREFILL_CHUNK: str(chunk)})
+        return [speed(trials[chunk]["decode"]), speed(trials[chunk]["prefill"])]
+
+    start = rates(center)
+    for direction in (-stride, stride):
+        best, chunk, better = start, center + direction, True
+        while better and floor <= chunk <= high:
+            now = rates(chunk)
+            better = any(n > b * (1.0 + FLAT_BAND) for n, b in zip(now, best))
+            best = [max(n, b) for n, b in zip(now, best)]
+            chunk += direction
+    return dict(sorted(trials.items()))
+
+
+def report_combined(phase, trials):
+    paired = {chunk: trial for chunk, trial in trials.items()
+              if speed(trial["decode"]) > 0 and trial["prefill"]["ms"] is not None}
+    best_decode = max((speed(trial["decode"]) for trial in paired.values()), default=0.0)
+    best_ms = min((trial["prefill"]["ms"] for trial in paired.values()), default=0.0)
+    marked = []
+    print(f"\ncombined phase (* within {FLAT_BAND:.0%} of both bests)")
+    print("   chunk  decode tok/s (rounds and median)     total prompt ms (cold and later turns)")
+    for chunk, trial in trials.items():
+        mark = " "
+        if (chunk in paired and speed(trial["decode"]) >= best_decode * (1.0 - FLAT_BAND)
+                and trial["prefill"]["ms"] <= best_ms * (1.0 + FLAT_BAND)):
+            mark = "*"
+            marked.append(chunk)
+        print(f" {mark}{chunk:6d}  {phase.decode.row(trial['decode'])}    {phase.row(trial['prefill'])}")
+    return marked, len(paired) == len(trials)
 
 
 def confirm(runner, phase, combination: dict) -> list[dict]:
@@ -908,9 +1241,11 @@ def report(phase, steps: list[dict], found: dict):
         print(f"  {name} {value if value is not None else '?'} ({source})")
 
 
-def result_line(settings: dict[str, str]) -> str:
-    return shlex.join([f"{k}={v}" for k, v in variables_of(settings).items()] + ["--"]
-                      + list(sum(flags_of(settings).items(), ())))
+def result_line(settings: dict[str, str], server_flags=()) -> str:
+    flags = flags_of(settings)
+    before = [(k, flags.pop(k)) for k in server_flags if k in flags]
+    return shlex.join([f"{k}={v}" for k, v in variables_of(settings).items()] + list(sum(before, ()))
+                      + ["--"] + list(sum(flags.items(), ())))
 
 
 def print_workload(workload: dict):
@@ -923,11 +1258,17 @@ def print_workload(workload: dict):
 
 
 def main():
-    ap = argparse.ArgumentParser(usage="uv run tools/calibrate.py [--phase decode|prefill|both] [--dry-run] "
-                                       "-- RENZA-COMMAND ...",
+    ap = argparse.ArgumentParser(usage="uv run tools/calibrate.py [--phase decode|prefill|both|combined] "
+                                       "[--step NAME | --chunks A B] [--center CHUNK] [--floor CHUNK] "
+                                       "[--log-dir DIR] [--dry-run] -- RENZA-COMMAND ...",
                                  description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--phase", choices=("decode", "prefill", "both"), default="both",
-                    help="what to tune (default: both, decode then prefill on its result)")
+    ap.add_argument("--phase", choices=("decode", "prefill", "both", "combined"), default="both",
+                    help="what to tune (default: both, decode then prefill; combined is DeepSeek only)")
+    ap.add_argument("--step", metavar="NAME", help="run just this DeepSeek decode or prefill step")
+    ap.add_argument("--chunks", nargs=2, type=int, metavar=("A", "B"), help="endpoints for --phase combined")
+    ap.add_argument("--center", type=int, metavar="CHUNK", help="where --phase combined's walk around starts")
+    ap.add_argument("--floor", type=int, metavar="CHUNK", help="the smallest chunk of that walk")
+    ap.add_argument("--log-dir", type=Path, metavar="DIR", help="save one server log per start")
     ap.add_argument("--dry-run", action="store_true", help="print the commands a run would start; start nothing")
     argv = sys.argv[1:]
     cut = argv.index("--") if "--" in argv else len(argv)
@@ -939,70 +1280,183 @@ def main():
     port = flag_value(server, "--port")
     if port is None:
         ap.error("the renza command has no --port")
+    models = [v for f, v in zip(server[1:], server[2:]) if f in {"-m", "--model"}]
+    model = models[-1] if models else "ds4flash.gguf"
+    try:
+        deepseek = gguf_architecture(model) == "deepseek41"
+    except (OSError, ValueError, struct.error) as e:
+        ap.error(f"cannot read the architecture of {model}: {e}")
+    decode_type, prefill_type = (DeepSeekDecode, DeepSeekPrefill) if deepseek else (Decode, Prefill)
     host = flag_value(server, "--host") or "127.0.0.1"
     host = "127.0.0.1" if host == "0.0.0.0" else host
     decode = options.phase in ("decode", "both")
     prefill = options.phase in ("prefill", "both")
+    combined = options.phase == "combined"
+    single = options.step is not None
+    pair = single and decode and options.step == THREADS_SHARE
+    if not deepseek and (combined or single):
+        ap.error("--phase combined and --step are DeepSeek only")
+    if single and options.phase not in ("decode", "prefill"):
+        ap.error("--step requires --phase decode or --phase prefill")
+    if options.chunks is not None and not combined:
+        ap.error("--chunks A B requires --phase combined")
+    chunk, stride, low, high = DS_CHUNK_CLIMB
+    if options.chunks is not None:
+        a, b = options.chunks
+        if not (low <= a <= high and low <= b <= high) or (b - a) % stride:
+            ap.error(f"--chunks endpoints must be in {low}..{high} and differ by a multiple of {stride}")
+    around = combined and options.chunks is None
+    if not around and (options.center is not None or options.floor is not None):
+        ap.error("--center and --floor are for --phase combined without --chunks")
+    center = chunk if options.center is None else options.center
+    floor = low if options.floor is None else options.floor
+    if not low <= floor <= center <= high:
+        ap.error(f"--floor and --center must be in {low}..{high}, the floor not above the center")
 
-    tuned_flags = TUNED if decode else ()
-    tuned_variables = (DECODE_VARIABLES if decode else ()) + (PREFILL_VARIABLES if prefill else ())
-    removed = [(f, v) for f in tuned_flags if (v := flag_value(engine, f)) is not None]
+    settings: dict[str, str] = {}
+    removed = []
+    base_source = "measured from the engine's defaults"
+    if deepseek:
+        modes = [v for f, v in zip(engine, engine[1:]) if f == DSPARK]
+        drafter = modes[-1:] != ["none"]
+        decode_steps = DS_DECODE_STEPS if decode else ()
+        if decode and drafter:
+            decode_steps = (DRAFT_VRAM,) + decode_steps
+        prefill_steps = (PREFILL_CHUNK,) if prefill else ()
+        if pair:
+            decode_steps = (CPU_THREADS, PCIE_FRAC)
+        elif single:
+            names = {name.lstrip("-"): name for name in decode_steps + prefill_steps}
+            if options.step not in names:
+                ap.error(f"--step for this phase and drafter mode must be one of: "
+                         f"{', '.join([*names, THREADS_SHARE] if decode else names)}")
+            only = (names[options.step],)
+            decode_steps, prefill_steps = (only, ()) if decode else ((), only)
+
+        tune_cap = DRAFT_VRAM in decode_steps
+        tune_chunk = PREFILL_CHUNK in decode_steps + prefill_steps
+        tuned_variables = (DS_CAP_VARIABLES if tune_cap or not drafter else ()) + (STREAM_FORCE,)
+        all_variables = DS_CAP_VARIABLES + (COPY_DMA,)
+        tuned_flags = tuple(name for name in decode_steps if name in (SUFFIX, CPU_THREADS, PCIE_FRAC))
+        tuned_flags += (PREFILL_CHUNK,)   # the chunk is a server flag: a copy in the engine part never stays
+        base_source = "reset for calibration"
+        print(f"DSpark {'on' if drafter else 'off'} (as given)")
+        if drafter and (tune_cap or not any(k in os.environ for k in DS_CAP_VARIABLES)):
+            settings[DRAFT_VRAM] = str(DS_DRAFT_CLIMB[0])
+            why = "decode base" if tune_cap else "no draft VRAM cap was given"
+            print(f"using {DRAFT_VRAM}={settings[DRAFT_VRAM]} ({why})")
+        if PREFILL_CHUNK in decode_steps:
+            settings[PREFILL_CHUNK] = str(chunk)
+        server_chunks = [v for f, v in zip(server[1:], server[2:]) if f == PREFILL_CHUNK]
+        if tune_chunk or combined:
+            if server_chunks:
+                removed.append((PREFILL_CHUNK, server_chunks[-1]))
+            server = without_flags(server, (PREFILL_CHUNK,))
+        elif not server_chunks and (v := flag_value(engine, PREFILL_CHUNK)) is not None:
+            server = with_flags(server, {PREFILL_CHUNK: v})
+        if "--verbose" not in engine:
+            engine += ["--verbose"]
+    else:
+        tuned_flags = TUNED if decode else ()
+        tuned_variables = (DECODE_VARIABLES if decode else ()) + (PREFILL_VARIABLES if prefill else ())
+        all_variables = DECODE_VARIABLES + PREFILL_VARIABLES
+    removed += [(f, v) for f in tuned_flags if (v := flag_value(engine, f)) is not None]
     if removed:
-        print("removed from the command (measured from the engine's defaults): " + shlex.join(sum(removed, ())))
+        print(f"removed from the command ({base_source}): " + shlex.join(sum(removed, ())))
     engine = without_flags(engine, tuned_flags)
     env = {k: v for k, v in os.environ.items() if k not in tuned_variables}
     unset = [f"{k}={v}" for k, v in os.environ.items() if k in tuned_variables]
     if unset:
-        print("removed from the environment (measured from the engine's defaults): " + shlex.join(unset))
-    inherited = [f"{k}={v}" for k, v in env.items() if k in DECODE_VARIABLES + PREFILL_VARIABLES]
+        print(f"removed from the environment ({base_source}): " + shlex.join(unset))
+    inherited = {k: v for k, v in env.items() if k in all_variables}
     if inherited:
-        print("kept from the environment (not tuned in this run): " + shlex.join(inherited))
-    workload = None
-    if prefill:
+        print("kept from the environment (not tuned in this run): " + shown(inherited))
+    if deepseek and COPY_DMA not in env:
+        print(f"{COPY_DMA} is not set: every start runs with the engine's default (off)")
+    if prefill or combined:
         removed = [(f, v) for f in KV_DISK_FLAGS if (v := flag_value(server, f)) is not None]
         if removed:
-            print("removed from the command in the prefill phase (no KV from an earlier start): "
+            name = "combined" if combined else "prefill"
+            print(f"removed from the command in the {name} phase (no KV from an earlier start): "
                   + shlex.join(sum(removed, ())))
+        prefill_server = without_flags(server, KV_DISK_FLAGS)
         workload = prefill_workload(Path(__file__).resolve().parent.parent)
         print_workload(workload)
 
     if options.dry_run:
-        print(f"dry run, assumed: every candidate is faster than the best so far (the most starts) except "
-              f"{shown(DRY_RUN_SLOWER)}; leave-one-out starts are slower (all picks kept), an engine count of "
-              f"{DRY_RUN_WORKERS} pool workers, the share settled at "
-              f"0.55 (a native pack's start-up default)")
-        runner = DryRun()
-        decoded = {}
-        if decode:
-            decoded = calibrate_decode(runner, Decode(server, engine))[2]
-        if prefill:
-            calibrate_prefill(runner, Prefill(without_flags(server, KV_DISK_FLAGS), engine, decoded, workload))
+        if deepseek:
+            print("dry run, assumed: climbs run to their farther bounds and every pick passes confirmation. "
+                  "Removed variables are unset unless listed on the start.")
+            if decode and prefill:
+                print("dry run, assumed: decode climbs up and prefill down for the chunk, to show the full walk.")
+        else:
+            print(f"dry run, assumed: every candidate is faster than the best so far (the most starts) except "
+                  f"{shown(DRY_RUN_SLOWER)}; leave-one-out starts are slower (all picks kept), an engine count of "
+                  f"{DRY_RUN_WORKERS} pool workers, the share settled at "
+                  f"0.55 (a native pack's start-up default)")
+        runner = DryRun(inherited if deepseek else None, decode and prefill)
+    else:
+        with socket.socket() as probe:
+            if probe.connect_ex((host, int(port))) == 0:
+                sys.exit(f"port {port} is in use: stop the server on it first")
+        runner = Server(f"http://{host}:{port}", flag_value(server, "--api-key"), env, options.log_dir)
+    began = time.monotonic()
+    results = []
+    walked = None
+    if decode:
+        phase = decode_type(server, engine)
+        if deepseek:
+            phase.base_settings = settings
+            if pair:
+                steps, found, settings = calibrate_threads_share(runner, phase)
+            else:
+                steps, found, settings = calibrate_deepseek(runner, phase, decode_steps, single)
+        else:
+            steps, found, settings = calibrate_decode(runner, phase)
+        results.append((phase, steps, found))
+    if prefill:
+        decode_chunk = int(settings.get(PREFILL_CHUNK, chunk))
+        if deepseek:
+            settings = settings | {PREFILL_CHUNK: str(chunk)}
+        phase = prefill_type(prefill_server, engine, settings, workload)
+        if deepseek:
+            steps, found, settings = calibrate_deepseek(runner, phase, prefill_steps, single)
+        else:
+            steps, found, settings = calibrate_prefill(runner, phase)
+        results.append((phase, steps, found))
+        if deepseek and decode and decode_chunk != int(settings[PREFILL_CHUNK]):
+            walked = (decode_chunk, int(settings[PREFILL_CHUNK]))
+            settings = {k: v for k, v in settings.items() if k != PREFILL_CHUNK}
+    if combined or walked:
+        walk_phase = DeepSeekCombined(prefill_server, engine, settings, workload)
+        if around:
+            walk_trials = walk_around(runner, walk_phase, center, floor)
+        else:
+            walk_trials = walk_chunks(runner, walk_phase, options.chunks if combined else walked)
+    if options.dry_run:
         for name, count in runner.counts.items():
             print(f"{name}: {count} starts, about {runner.seconds[name] / 60:.0f} min")
         print(f"{runner.starts} starts under these assumptions, about {sum(runner.seconds.values()) / 60:.0f} min "
-              f"(a start {START_SECONDS:.0f} s; decode: {WARM_UP_SECONDS} s per warm-up, {ANSWER_SECONDS} s per "
-              f"answer; prefill: {COLD_TOKENS_PER_SECOND:.0f} tok/s cold, {TURN_TOKENS_PER_SECOND:.0f} tok/s in "
-              f"later turns, {SHORT_ANSWER_SECONDS} s per answer)")
+              f"(a start {decode_type.start_seconds:.0f} s; decode: {decode_type.warm_up_seconds} s per warm-up, "
+              f"{decode_type.answer_seconds} s per answer; prefill: {prefill_type.cold_tps:.0f} tok/s cold, "
+              f"{prefill_type.turn_tps:.0f} tok/s in later turns, {prefill_type.answer_seconds} s per answer)")
         return
-    with socket.socket() as probe:
-        if probe.connect_ex((host, int(port))) == 0:
-            sys.exit(f"port {port} is in use: stop the server on it first")
-    runner = Server(f"http://{host}:{port}", flag_value(server, "--api-key"), env)
-    began = time.monotonic()
-    results = []
-    settings: dict[str, str] = {}
-    if decode:
-        phase = Decode(server, engine)
-        steps, found, settings = calibrate_decode(runner, phase)
-        results.append((phase, steps, found))
-    if prefill:
-        phase = Prefill(without_flags(server, KV_DISK_FLAGS), engine, settings, workload)
-        steps, found, settings = calibrate_prefill(runner, phase)
-        results.append((phase, steps, found))
     for phase, steps, found in results:
         report(phase, steps, found)
+    if pair:
+        report_threads_share(results[0][1])
+    if combined or walked:
+        marked, complete = report_combined(walk_phase, walk_trials)
+        if walked:
+            if len(marked) == 1 and complete:   # a chunk with no sample could have been the one to take
+                settings[PREFILL_CHUNK] = str(marked[0])
+            else:
+                print(f"Choose {PREFILL_CHUNK} from the combined table ({len(marked)} marked).")
     print(f"\n{runner.starts} starts, {(time.monotonic() - began) / 60:.1f} min in total")
-    print(result_line(settings))
+    if not combined:
+        if deepseek and not drafter:
+            print(f"Unset {DRAFT_VRAM} and {DRAFT_VRAM_ALIAS} when using {DSPARK} none.")
+        print(result_line(settings, decode_type.server_flags))
 
 
 if __name__ == "__main__":

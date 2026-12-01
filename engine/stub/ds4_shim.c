@@ -61,6 +61,12 @@ struct ds4_engine {
     renza_engine *engine;
 };
 
+/* The opened engine's family, for the calls that take no engine, where ds4
+ * reads its process-global DS4_MODEL_FAMILY (think mode for a context).
+ * Qwen until one is opened (the answers the server tests expect); kept
+ * after a close, as ds4's. */
+static renza_model_family g_model_family = RENZA_MODEL_QWEN4;
+
 /* tokens_view mirrors the renza session's history (it shares its storage);
  * every wrapper that changes the history refreshes it.
  *
@@ -74,6 +80,8 @@ struct ds4_session {
     ds4_tokens tokens_view;
     ds4_session_progress_fn progress;
     void *progress_ud;
+    ds4_session_progress_fn display_progress;
+    void *display_progress_ud;
     bool has_held;
     int held;
     /* The last sample or eval_speculative's, for ds4_session_eval, which
@@ -217,7 +225,7 @@ uint32_t ds4_think_max_min_context(void) {
 
 ds4_think_mode ds4_think_mode_for_context(ds4_think_mode mode, int ctx_size) {
     return (ds4_think_mode)renza_think_mode_for_context((renza_think_mode)mode, ctx_size,
-                                                        RENZA_MODEL_QWEN4);
+                                                        g_model_family);
 }
 
 const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode) {
@@ -275,6 +283,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     }
     ds4_engine *e = shim_xcalloc(1, sizeof(*e));
     e->engine = engine;
+    g_model_family = renza_engine_model_family(engine);
     *out = e;
     return 0;
 }
@@ -315,8 +324,7 @@ bool ds4_engine_is_glm53(ds4_engine *e) {
 }
 
 bool ds4_engine_is_deepseek41(ds4_engine *e) {
-    (void)e;
-    return false;
+    return e && renza_engine_model_family(e->engine) == RENZA_MODEL_DEEPSEEK41;
 }
 
 int ds4_engine_layer_count(ds4_engine *e) {
@@ -525,11 +533,16 @@ void ds4_session_set_progress(ds4_session *s, ds4_session_progress_fn fn, void *
     renza_session_set_progress(s->session, fn ? forward_progress : NULL, s);
 }
 
-/* renza reports chunk progress only; the server's keepalive runs on it. */
+static void forward_display_progress(void *ud, int done, int total) {
+    ds4_session *s = ud;
+    s->display_progress(s->display_progress_ud, "prefill_display", done, total);
+}
+
 void ds4_session_set_display_progress(ds4_session *s, ds4_session_progress_fn fn, void *ud) {
-    (void)s;
-    (void)fn;
-    (void)ud;
+    if (!s) return;
+    s->display_progress = fn;
+    s->display_progress_ud = ud;
+    renza_session_set_display_progress(s->session, fn ? forward_display_progress : NULL, s);
 }
 
 void ds4_session_set_cancel(ds4_session *s, ds4_session_cancel_fn fn, void *ud) {

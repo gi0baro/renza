@@ -4,12 +4,12 @@
 # ///
 """Build renza's MTP draft layer directly from the fetched BF16 tensors.
 
-    uv run tools/mtp_rt.py --src DIR --draft-vocab draft_vocab.bin --out DIR/rt
+    uv run tools/qwen/mtp_rt.py --src DIR --draft-vocab draft_vocab.bin --out DIR/rt
 
 Routed experts use Q2_0 with per-block MSE scale search; large dense projections
 use Q8_0. The remaining matrices stay BF16, and F32 norm weights include Gemma's
 1 + w. The output also includes the supplied draft vocabulary. Run
-`tools/mtp_fetch.py verify` on --src first.
+`tools/qwen/mtp_fetch.py verify` on --src first.
 
 dense.txt has one line per dense tensor: name kind rows cols offset bytes, with kind q8_0, bf16 or f32 and the
 offset into dense.bin.
@@ -138,7 +138,7 @@ def write_dense(src: Path, out: Path, manifest: list[dict]) -> tuple[int, list[s
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--src", required=True, help="directory written by tools/mtp_fetch.py fetch")
+    ap.add_argument("--src", required=True, help="directory written by tools/qwen/mtp_fetch.py fetch")
     ap.add_argument("--draft-vocab", required=True)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()

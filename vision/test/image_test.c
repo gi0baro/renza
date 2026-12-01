@@ -1,9 +1,10 @@
-/* Decode and Qwen3.8 preprocessing.  With --ds4 LIB, every IMAGE is also run
- * through ds4's own ds4_image.c (built as LIB) and the results compared byte
- * for byte; IMAGE=TOKENS:GW:GH adds the expected token count and merged grid. */
+/* Decode and Qwen3.8 / DeepSeek V4.1 preprocessing. With --ds4 LIB, compare
+ * against ds4's own ds4_image.c (built as LIB). IMAGE=TOKENS:GW:GH adds the
+ * expected Qwen token count and merged grid. */
 #include "image.h"
 
 #include <dlfcn.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -148,6 +149,22 @@ static int check_jpeg_sos_rejected(uint8_t ss, uint8_t se) {
     return 1;
 }
 
+/* ds4_image.h's ds4_deepseek4_image_patches. The oracle doesn't expose offsets. */
+typedef struct {
+    uint32_t content_width;
+    uint32_t content_height;
+    uint32_t padded_width;
+    uint32_t padded_height;
+    uint32_t grid_width;
+    uint32_t grid_height;
+    uint32_t llm_grid_width;
+    uint32_t llm_grid_height;
+    uint32_t patch_count;
+    float *patches;
+} ds4_deepseek4_image_patches;
+
+static int (*ds4_deepseek41)(ds4_deepseek4_image_patches *, const renza_image *, char *, size_t);
+
 static bool load_ds4(const char *lib, image_api *api) {
     void *h = dlopen(lib, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
     if (!h) {
@@ -158,7 +175,71 @@ static bool load_ds4(const char *lib, image_api *api) {
     *(void **)&api->image_free = dlsym(h, "ds4_image_free");
     *(void **)&api->preprocess = dlsym(h, "ds4_image_preprocess_qwen4");
     *(void **)&api->patches_free = dlsym(h, "ds4_image_patches_free");
-    return api->decode && api->image_free && api->preprocess && api->patches_free;
+    *(void **)&ds4_deepseek41 = dlsym(h, "ds4_image_preprocess_deepseek41");
+    if (api->decode && api->image_free && api->preprocess && api->patches_free && ds4_deepseek41) return true;
+    fprintf(stderr, "FAIL: missing ds4 image oracle symbols\n");
+    return false;
+}
+
+static void compare_deepseek41(const char *name, const renza_image *a, const renza_image *b) {
+    enum { PATCH = 14 };
+    renza_deepseek41_image canvas;
+    ds4_deepseek4_image_patches oracle;
+    char ea[256] = {0}, eb[256] = {0};
+    const int da = renza_image_preprocess_deepseek41(&canvas, a, ea, sizeof(ea));
+    const int db = ds4_deepseek41(&oracle, b, eb, sizeof(eb));
+    CHECK(da && db, "%s V4.1: preprocess renza=%d (%s) ds4=%d (%s)", name, da, ea, db, eb);
+    if (da && db) {
+        const uint32_t ox = (uint32_t)lrint((oracle.padded_width - oracle.content_width) * 0.5);
+        const uint32_t oy = (uint32_t)lrint((oracle.padded_height - oracle.content_height) * 0.5);
+        const uint32_t tokens = oracle.llm_grid_height * (oracle.llm_grid_width + 1u) + 2u;
+        const bool same = canvas.padded_width == oracle.padded_width && canvas.padded_height == oracle.padded_height &&
+                          canvas.grid_width == oracle.grid_width && canvas.grid_height == oracle.grid_height &&
+                          canvas.llm_grid_width == oracle.llm_grid_width && canvas.llm_grid_height == oracle.llm_grid_height &&
+                          canvas.content_width == oracle.content_width && canvas.content_height == oracle.content_height &&
+                          canvas.offset_x == ox && canvas.offset_y == oy && canvas.token_count == tokens;
+        CHECK(same && tokens <= MAX_TOKENS, "%s V4.1: padding, grid, content box or span length differs from ds4", name);
+        if (same) {
+            size_t index = 0;
+            float max_delta = 0.0f;
+            for (uint32_t py = 0; py < oracle.grid_height; py++) {
+                for (uint32_t px = 0; px < oracle.grid_width; px++) {
+                    for (uint32_t c = 0; c < 3; c++) {
+                        for (uint32_t y = 0; y < PATCH; y++) {
+                            for (uint32_t x = 0; x < PATCH; x++) {
+                                const size_t pixel = (size_t)(py * PATCH + y) * canvas.padded_width + px * PATCH + x;
+                                const float normalized = (canvas.rgb[pixel * 3 + c] / 255.0f - 0.5f) / 0.5f;
+                                max_delta = fmaxf(max_delta, fabsf(normalized - oracle.patches[index++]));
+                            }
+                        }
+                    }
+                }
+            }
+            CHECK(max_delta <= 2.0f / 255.0f, "%s V4.1: normalized RGB8 delta %g exceeds one level", name, max_delta);
+            printf("%s V4.1: %ux%u -> %ux%u, %u positions, LLM grid %ux%u, max RGB8 delta %g\n", name,
+                   a->width, a->height, canvas.padded_width, canvas.padded_height, tokens,
+                   canvas.llm_grid_width, canvas.llm_grid_height, max_delta);
+        }
+    }
+    if (da) free(canvas.rgb);
+    if (db) free(oracle.patches);
+}
+
+static void compare_deepseek41_shape(const char *name, uint32_t width, uint32_t height) {
+    renza_image image = {.width = width, .height = height};
+    image.rgb = malloc((size_t)width * height * 3);
+    CHECK(image.rgb, "%s: allocation", name);
+    if (!image.rgb) return;
+    for (uint32_t y = 0; y < height; y++) {
+        for (uint32_t x = 0; x < width; x++) {
+            uint8_t *pixel = image.rgb + ((size_t)y * width + x) * 3;
+            pixel[0] = (uint8_t)(x * 53);
+            pixel[1] = (uint8_t)(y * 83);
+            pixel[2] = (uint8_t)((x + y) * 23);
+        }
+    }
+    compare_deepseek41(name, &image, &image);
+    renza_image_free(&image);
 }
 
 static void compare_image(const image_api *ds4, const char *arg) {
@@ -201,6 +282,7 @@ static void compare_image(const image_api *ds4, const char *arg) {
             printf("%s: %ux%u -> %u tokens, merged grid %ux%u, identical to ds4\n", path, a.width, a.height,
                    pa.image_token_count, pa.grid_width / MERGE, pa.grid_height / MERGE);
         }
+        compare_deepseek41(path, &a, &b);
     }
     renza_api.patches_free(&pa);
     ds4->patches_free(&pb);
@@ -214,6 +296,9 @@ int main(int argc, char **argv) {
         image_api ds4;
         if (!load_ds4(argv[2], &ds4)) return 1;
         for (int i = 3; i < argc; i++) compare_image(&ds4, argv[i]);
+        compare_deepseek41_shape("small", 9, 7);
+        compare_deepseek41_shape("wide", 1024, 113);
+        compare_deepseek41_shape("large", 2080, 1560);
     } else if (argc == 3) {
         check_tokens(1024, 768, 768, 32, 24);
         check_tokens(1024, 1024, 1024, 32, 32);

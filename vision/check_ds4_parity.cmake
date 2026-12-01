@@ -1,5 +1,6 @@
 # Builds ds4's own ds4_image.c (read-only, from DS4_DIR) as a shared library
-# and runs TEST_BINARY --ds4 on IMAGES (PATH[=TOKENS:GW:GH] joined by |).
+# and runs both families on IMAGES (PATH[=TOKENS:GW:GH] joined by |),
+# plus the test binary's generated DeepSeek V4.1 shapes.
 if(NOT EXISTS "${DS4_DIR}/ds4_image.c")
     message("SKIP: ds4 preprocessing parity requires ${DS4_DIR}/ds4_image.c")
     return()
@@ -28,5 +29,5 @@ if(NOT result EQUAL 0)
     message(FATAL_ERROR "preprocessing differs from ds4's (${result})")
 endif()
 if(missing)
-    message("SKIP: fixtures absent: ${missing}")
+    message(STATUS "File fixtures absent: ${missing}")
 endif()

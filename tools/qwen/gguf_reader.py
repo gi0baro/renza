@@ -2,7 +2,7 @@
 # requires-python = ">=3.14"
 # dependencies = []
 # ///
-"""GGUF v3 header reader (metadata and tensor table) for tools/iq_pack.py. Tensor data is not read."""
+"""GGUF v3 header reader (metadata and tensor table) for tools/qwen/iq_pack.py. Tensor data is not read."""
 from __future__ import annotations
 
 import dataclasses

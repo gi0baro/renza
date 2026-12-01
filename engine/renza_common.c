@@ -12,11 +12,6 @@
 #include "renza_common.h"
 #include "tokenizer.h"
 
-static const char MODEL_ARCH[] = "qwen4exp";
-
-/* ds4's variant id for Qwen3.8 Flash Next (DS4_VARIANT_QWEN4_EXP). */
-enum { MODEL_ID_QWEN4 = 5 };
-
 /* DeepSeek recommends Think Max only with at least a 384K-token context window.
  * Below that size we keep ordinary thinking to avoid injecting a prompt that
  * asks for a reasoning budget the allocated context is not meant to hold. */
@@ -33,6 +28,7 @@ static const char *const QWEN4_REASONING_LOW =
 struct renza_engine_text {
     renza_model model;
     renza_vocab *vocab;
+    const char *architecture;
     char *model_name;
 };
 
@@ -148,11 +144,10 @@ uint32_t renza_think_max_min_context(void) {
     return THINK_MAX_MIN_CONTEXT;
 }
 
-/* ds4 keeps MAX at any size only for DeepSeek V4.1, which is not a renza family. */
 renza_think_mode renza_think_mode_for_context(renza_think_mode mode, int ctx_size,
                                               renza_model_family family) {
-    (void)family;
-    if (mode == RENZA_THINK_MAX && (uint32_t)(ctx_size > 0 ? ctx_size : 0) < THINK_MAX_MIN_CONTEXT) {
+    if (family != RENZA_MODEL_DEEPSEEK41 &&
+        mode == RENZA_THINK_MAX && (uint32_t)(ctx_size > 0 ? ctx_size : 0) < THINK_MAX_MIN_CONTEXT) {
         return RENZA_THINK_HIGH;
     }
     return mode;
@@ -185,43 +180,53 @@ void renza_engine_options_init(renza_engine_options *opt) {
     opt->prompt_cache = RENZA_OPTION_DEFAULT;
 }
 
-static bool gguf_string_is(const renza_model *m, const char *key, const char *want) {
-    renza_str s;
-    return renza_model_get_string(m, key, &s) &&
-           s.len == strlen(want) && memcmp(s.ptr, want, s.len) == 0;
+renza_model_family renza_engine_gguf_family(const char *native_gguf) {
+    renza_model m;
+    if (!renza_model_open(&m, native_gguf, NULL, 0)) return 0;
+    renza_model_family family = renza_gguf_family(&m, NULL);
+    renza_model_close(&m);
+    return family;
 }
 
-static char *gguf_model_name(const renza_model *m) {
+static char *gguf_model_name(const renza_model *m, const char *architecture) {
     renza_str s;
     if (!renza_model_get_string(m, "general.name", &s)) {
-        s.ptr = MODEL_ARCH;
-        s.len = sizeof(MODEL_ARCH) - 1;
+        s.ptr = architecture;
+        s.len = strlen(architecture);
     }
     char *name = renza_xcalloc(1, (size_t)s.len + 1);
     memcpy(name, s.ptr, (size_t)s.len);
     return name;
 }
 
-renza_engine_text *renza_engine_text_open(const char *native_gguf, char *err, size_t errlen) {
+static renza_engine_text *engine_text_open(const char *native_gguf, bool qwen4_only, char *err, size_t errlen) {
     renza_engine_text *t = renza_xcalloc(1, sizeof(*t));
     if (!renza_model_open(&t->model, native_gguf, err, errlen)) {
         free(t);
         return NULL;
     }
-    if (!gguf_string_is(&t->model, "general.architecture", MODEL_ARCH)) {
-        renza_set_err(err, errlen, "the native GGUF is not a qwen4exp model");
-        renza_model_close(&t->model);
-        free(t);
-        return NULL;
+    const renza_model_family family = renza_gguf_family(&t->model, &t->architecture);
+    if (!family || (qwen4_only && family != RENZA_MODEL_QWEN4)) {
+        renza_set_err(err, errlen, qwen4_only ? "the native GGUF is not a qwen4exp model" :
+                      "unsupported general.architecture in the native GGUF");
+        goto fail;
     }
-    t->vocab = renza_vocab_create(&t->model, err, errlen);
-    if (!t->vocab) {
-        renza_model_close(&t->model);
-        free(t);
-        return NULL;
-    }
-    t->model_name = gguf_model_name(&t->model);
+    t->vocab = renza_vocab_create(&t->model, family, err, errlen);
+    if (!t->vocab) goto fail;
+    t->model_name = gguf_model_name(&t->model, t->architecture);
     return t;
+
+fail:
+    renza_engine_text_close(t);
+    return NULL;
+}
+
+renza_engine_text *renza_engine_text_open(const char *native_gguf, char *err, size_t errlen) {
+    return engine_text_open(native_gguf, false, err, errlen);
+}
+
+renza_engine_text *renza_engine_text_open_qwen4(const char *native_gguf, char *err, size_t errlen) {
+    return engine_text_open(native_gguf, true, err, errlen);
 }
 
 void renza_engine_text_close(renza_engine_text *t) {
@@ -239,54 +244,56 @@ int renza_engine_text_vocab_size(const renza_engine_text *t) {
 int renza_engine_text_arch_u32(const renza_engine_text *t, const char *name) {
     char key[64];
     uint32_t v = 0;
-    snprintf(key, sizeof(key), "%s.%s", MODEL_ARCH, name);
+    snprintf(key, sizeof(key), "%s.%s", t->architecture, name);
     return renza_model_get_u32(&t->model, key, &v) ? (int)v : 0;
 }
 
 renza_model_family renza_engine_model_family(const renza_engine *e) {
-    (void)e;
-    return RENZA_MODEL_QWEN4;
+    return e->family;
 }
 
 int renza_engine_model_id(const renza_engine *e) {
-    (void)e;
-    return MODEL_ID_QWEN4;
+    return e->model_id;
 }
 
 const char *renza_engine_model_name(const renza_engine *e) {
-    return renza_engine_text_of(e)->model_name;
+    return e->text->model_name;
 }
 
 void renza_engine_tokenize_chat(const renza_engine *e, const char *text, size_t len,
                                 renza_tokens *out) {
-    renza_tokenize_rendered_chat(renza_engine_text_of(e)->vocab, text, len, out);
+    renza_tokenize_rendered_chat(e->text->vocab, text, len, out);
 }
 
 char *renza_engine_token_text(const renza_engine *e, int token, size_t *len) {
-    return renza_token_text(renza_engine_text_of(e)->vocab, token, len);
+    return renza_token_text(e->text->vocab, token, len);
 }
 
 int renza_engine_token_eos(const renza_engine *e) {
-    return renza_token_eos(renza_engine_text_of(e)->vocab);
+    return renza_token_eos(e->text->vocab);
 }
 
 int renza_engine_token_user(const renza_engine *e) {
-    return renza_token_user(renza_engine_text_of(e)->vocab);
+    return renza_token_user(e->text->vocab);
 }
 
 int renza_engine_token_assistant(const renza_engine *e) {
-    return renza_token_assistant(renza_engine_text_of(e)->vocab);
+    return renza_token_assistant(e->text->vocab);
 }
 
 bool renza_engine_token_is_stop(const renza_engine *e, int token, renza_think_mode mode) {
-    return renza_token_is_stop_for_thinking(renza_engine_text_of(e)->vocab, token,
-                                            renza_think_mode_enabled(mode));
+    return renza_token_is_stop_for_thinking(e->text->vocab, token, renza_think_mode_enabled(mode));
 }
 
 void renza_vision_embedding_free(renza_vision_embedding *embedding) {
     if (!embedding) return;
     free(embedding->rows);
     memset(embedding, 0, sizeof(*embedding));
+}
+
+int renza_session_no_engine(char *err, size_t errlen) {
+    renza_set_err(err, errlen, "a test checkpoint has no engine");
+    return RENZA_ERROR;
 }
 
 renza_session *renza_session_book_new(void) {
@@ -381,6 +388,11 @@ bool renza_session_checkpoint_valid(const renza_session *s) {
 void renza_session_set_progress(renza_session *s, renza_progress_fn fn, void *ud) {
     s->progress = fn;
     s->progress_ud = ud;
+}
+
+void renza_session_set_display_progress(renza_session *s, renza_progress_fn fn, void *ud) {
+    s->display_progress = fn;
+    s->display_progress_ud = ud;
 }
 
 void renza_session_set_cancel(renza_session *s, renza_cancel_fn fn, void *ud) {
