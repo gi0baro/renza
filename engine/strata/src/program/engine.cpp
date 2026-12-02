@@ -43,6 +43,7 @@
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/nv_defaults.hpp"
@@ -451,6 +452,10 @@ struct Options {
     std::string mtp_q4;   ///< "" (off), all, proj (the projections only) or head (the draft head only)
     /// --mtp-draft-vocab FILE (opt-in): the draft head's token subset from FILE instead of <mtp>/draft_vocab.bin
     std::string mtp_draft_vocab;
+    /// Looped Qwen3.8-Flash-Next recurrent core adapter (strata/kernels/loop_adapter.hpp). Opt-in.
+    std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
+    int loop_passes = 0;                   ///< --loop-passes N (default 2 when --loop-adapter is given)
+    float loop_cd_omega = 0.0f;            ///< --loop-cd-omega F (optional LoopCD-Hidden weight, default 0.0)
 };
 
 void usage() {
@@ -550,6 +555,9 @@ void usage() {
                  "  --lookup-chain-min M  the shortest context match --lookup-chain extends on (default 3)\n"
                  "  --mtp-q4 all|proj|head  opt-in: the draft layer's projections and/or draft head as 4-bit copies\n"
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
+                 "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next recurrent adapter (.safetensors + optional sibling .json)\n"
+                 "  --loop-passes N      recurrent core passes T when --loop-adapter is set (default 2; supports 2..8)\n"
+                 "  --loop-cd-omega F    optional ratio-preserving LoopCD-Hidden weight after final pass (default 0.0)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -1790,6 +1798,9 @@ int EngineState::parse_options(int argc, char** argv) {
             }
         }
         else if (a == "--mtp-draft-vocab") o.mtp_draft_vocab = next("--mtp-draft-vocab");
+        else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
+        else if (a == "--loop-passes") o.loop_passes = std::atoi(next("--loop-passes"));
+        else if (a == "--loop-cd-omega") o.loop_cd_omega = std::strtof(next("--loop-cd-omega"), nullptr);
         else if (a == "--eos-ids") {
             std::string e;
             if (!parse_i64_list(next("--eos-ids"), o.eos_ids, e)) { return fail(2, "--eos-ids: %s\n", e.c_str()); }
@@ -2388,6 +2399,16 @@ int EngineState::start_up(int argc, char** argv) {
                     (unsigned long long) (total_b >> 20));
     }
     mem_mark("the CUDA context and the weight arena");
+    if (!o.loop_adapter.empty()) {
+        const int passes = o.loop_passes > 0 ? o.loop_passes : 2;
+        std::string loop_sum, loop_err;
+        if (!strata::kernels::loop_adapter_load(o.loop_adapter, passes, o.loop_cd_omega, g.n_layers, g.n_embd, g.hc,
+                                                loop_sum, loop_err)) {
+            return fail(2, "strata generate: %s\n", loop_err.c_str());
+        }
+        std::fprintf(stderr, "strata generate: loop adapter loaded (%s) from %s\n", loop_sum.c_str(),
+                     o.loop_adapter.c_str());
+    }
     load_t0 = std::chrono::steady_clock::now();
     auto load_s = [&] {
         const auto t = std::chrono::steady_clock::now();

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: %s PRESET\nPresets: qwen, deepseek\n' "$0" >&2
+    printf 'Usage: %s PRESET\nPresets: qwen, qwen-loop, deepseek\n' "$0" >&2
     exit 2
 }
 
@@ -13,7 +13,7 @@ RENZA_DATA=${RENZA_DATA:-$repo/data}
 RENZA_KV_DIR=${RENZA_KV_DIR:-$HOME/.cache/renza/kv}
 
 case $1 in
-    qwen)
+    qwen|qwen-loop)
         native=$RENZA_MODELS/swift-IQ3_S/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf
         export STRATA_ADAPT_FETCH=1 STRATA_SELECT_TWO_PASS=1 STRATA_IQ4_W4A8=1 STRATA_ROUTE_TAIL_SKIP=0
         args=(
@@ -30,6 +30,9 @@ case $1 in
             --kv-resident 32768 --vram-reserve-mib 420 --spec-min-p 0.8
             --adapt-every 2 --adapt-swaps 96 --adapt-decay 0.837 --pool-workers 6
         )
+        if [[ $1 == qwen-loop ]]; then
+            args+=(--loop-adapter "$RENZA_DATA/qwen/loop/ckpt_final.safetensors" --loop-passes 2)
+        fi
         ;;
     deepseek)
         native=$RENZA_MODELS/deepseek41-flash-1017/DeepSeek-V4.1-Flash-1017-CoderPlus240-IQ2_XXS-00001-of-00004.gguf

@@ -45,6 +45,7 @@ uv run tools/deepseek41/pack_gguf.py --model /data/ML/models-renza/deepseek41-fl
 
 ```sh
 RENZA_API_KEY=... ./run-renza.sh qwen
+RENZA_API_KEY=... ./run-renza.sh qwen-loop
 RENZA_API_KEY=... ./run-renza.sh deepseek
 ```
 

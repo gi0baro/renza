@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fetches the pinned files renza runs on: the two GGUF shards and the mmproj into --models, Strata's expert profile
-# and draft vocabulary into --data. A file that matches its pin (size and SHA-256) is skipped; a mismatch stops
-# the script with an error and nothing is deleted.
+# and draft vocabulary and the loop adapter (the qwen-loop preset) into --data. A file that matches its pin (size and
+# SHA-256) is skipped; a mismatch stops the script with an error and nothing is deleted.
 set -euo pipefail
 
 usage() {
@@ -61,6 +61,7 @@ fetch() {
 # The repo keeps every file at its root; locally the shards go in swift-IQ3_S/.
 models_url=https://huggingface.co/ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/99bb8f7f95c7aa7b24a36a7786a4f657b30f5d3d
 data_url=https://raw.githubusercontent.com/Niko1221/Strata/v0.2.13/data
+loop_url=https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next/resolve/6dd1db3e9e66ae80e29cfc816f604cc0960e0cec
 shard=Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S
 mmproj=mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf
 
@@ -76,3 +77,5 @@ fetch "$data/expert-profile.bin" "$data_url/expert-profile.bin" 196632 \
     8f59b4aa8873209dff11c11e37bcda9529a1335b724a1afeea37bf6388975baf
 fetch "$data/draft_vocab.bin" "$data_url/draft_vocab.bin" 425196 \
     b1e1d3a7a9e4bf862dcd5923ce661fb59bbd07907e594df5cf86a62ac235cb91
+fetch "$data/loop/ckpt_final.safetensors" "$loop_url/ckpt_final.safetensors" 280990961 \
+    021b46c882468bd623b81a887ebd3ed2dcbc4c3a00a53e1ebb3b7c1d21230602
