@@ -17,12 +17,12 @@ case $1 in
         native=$RENZA_MODELS/swift-IQ3_S/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf
         export STRATA_ADAPT_FETCH=1 STRATA_SELECT_TWO_PASS=1 STRATA_IQ4_W4A8=1 STRATA_ROUTE_TAIL_SKIP=0
         args=(
-            -c 262144
+            -c 278528
             -m "$native"
             --pack "$RENZA_DATA/qwen/pack"
             --mtp-model "$RENZA_DATA/qwen/mtp/rt"
             --vision "$RENZA_MODELS/mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf"
-            --kv-disk-dir "$RENZA_KV_DIR" --kv-disk-space-mb 4096
+            --kv-disk-dir "$RENZA_KV_DIR" --kv-disk-space-mb 8192
             --
             --ple-gguf "$native"
             --expert-profile "$RENZA_DATA/qwen/expert-profile.bin"
