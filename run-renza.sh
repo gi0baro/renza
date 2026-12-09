@@ -31,7 +31,7 @@ case $1 in
             --adapt-every 2 --adapt-swaps 96 --adapt-decay 0.837 --pool-workers 6
         )
         if [[ $1 == qwen-loop ]]; then
-            args+=(--loop-adapter "$RENZA_DATA/qwen/loop/ckpt_final.safetensors" --loop-passes 2)
+            args+=(--loop-adapter "$RENZA_DATA/qwen/loop/ckpt_merged_v31.safetensors" --loop-passes 2)
         fi
         ;;
     deepseek)
