@@ -108,6 +108,14 @@
 #include <set>
 #include <vector>
 
+namespace strata::program {
+struct SessionCopyData {
+    core::SavedConversation image;
+    core::SessionFileIdentity id;
+    size_t bytes() const { return sizeof(SessionCopyData) + image.bytes(); }
+};
+}  // namespace strata::program
+
 namespace {
 // Windows' WDDM driver model: native Windows, or WSL2 (its GPU goes through /dev/dxg to the Windows driver).  There,
 // pinning a large arena into two CUDA contexts leaves WDDM refusing every later allocation (the 5080 + 3090 rig);
@@ -1316,6 +1324,7 @@ using strata::program::kUnavailable;
 using strata::program::ProgressFn;
 using strata::program::RequestStats;
 using strata::program::Sampling;
+using strata::program::SessionCopyData;
 using strata::program::SyncProgress;
 // Everything `strata --serve` builds before its first request (start-up, then the serve set-up), and the one
 // session's state.  The members are the old main()'s locals, declared in the order it declared them, so they are
@@ -1336,6 +1345,10 @@ struct EngineState {
     // Disk sessions (Session::save / load): the serve loop's SAVE / RESTORE between requests
     int save_session(const std::string& path, std::vector<int32_t>& saved);
     int load_session(const std::string& path, std::vector<int32_t>& restored);
+    int capture_session(std::shared_ptr<SessionCopyData>& copy);
+    int install_session(const std::shared_ptr<SessionCopyData>& copy, std::vector<int32_t>& restored);
+    int restore_image(const strata::core::SavedConversation& image, strata::core::SavedConversation& metadata,
+                      size_t bytes, const char* kind, const std::string& source, std::vector<int32_t>& restored);
     bool session_identity(strata::core::SessionFileIdentity& id, std::string& e, const std::function<void()>& next_file);
     // QUIT or the end of input: the open request ends, the round in flight lands, the profile is saved.  False when
     // the engine is dead.
@@ -1470,6 +1483,8 @@ struct EngineState {
     std::vector<int32_t> live;
     std::vector<ImgKey> live_imgs, req_imgs;
     bool live_ok = false;
+    std::weak_ptr<SessionCopyData> last_copy;   // never keeps a dropped copy alive or matches a recycled address
+    int64_t clean_tokens = 0;
     // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
     bool nan_flush = false;
     // #3465: the non-finite logits came in a window that reads the PROMPT's tail (the last few tokens, read through
@@ -4447,6 +4462,7 @@ int EngineState::serve_setup() {
         std::fflush(stderr);
         nf_hit = true;
         nan_flush = true;
+        clean_tokens = 0;
         if (std::strcmp(what, "prompt") == 0) nf_prompt_windows = true;
         return true;
     };
@@ -5577,6 +5593,7 @@ int EngineState::sync_request(const int32_t* tokens, int64_t n, const ImageSpan*
     auto off_path = [&](const ConvCheckpoint& c) {
         return (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
     };
+    clean_tokens = std::min(clean_tokens, resume);
     checks.erase(std::remove_if(checks.begin(), checks.end(), off_path), checks.end());
     live_ok = false;   // until this request has finished, the session is in between
     // the elastic K/V: this request rewrites every cell from `resume` on, so cells past this prompt's are no
@@ -6500,6 +6517,8 @@ int EngineState::finish_request() {
 
 void EngineState::invalidate_session() {
     if (request_open) finish_request();
+    last_copy.reset();
+    clean_tokens = 0;
     live_ok = false;
     checks.clear();
     tail_ckpt_len = -1;
@@ -6577,6 +6596,23 @@ bool EngineState::session_identity(strata::core::SessionFileIdentity& id, std::s
     return true;
 }
 
+static bool admit_session_ram(uint64_t need, const char* action, std::string& why) {
+    const auto mem = strata::core::sample_host_memory();
+    const auto avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+    if (strata::core::conversation_memory_admit(avail, need, (uint64_t) kConversationCacheMinFreeMib << 20))
+        return true;
+    why = std::string("not enough RAM to ") + action + " (" +
+          (need == UINT64_MAX ? std::string("unknown") : std::to_string(need >> 20)) + " MiB plus a floor of " +
+          std::to_string(kConversationCacheMinFreeMib) + " MiB needed, " + ram_note(mem) + ")";
+    return false;
+}
+
+// a step that blocks in one call: its explicit allowance, announced before it starts
+static void session_blocking(const char* phase, uint64_t bytes) {
+    strata::core::progress_at(phase);
+    strata::core::progress_allow(strata::core::session_phase_limit_s(bytes));
+}
+
 // The serve loop's SAVE: the file holds what a parked conversation holds (conversation_file.hpp).  A refusal or a
 // failure leaves the engine in step (the live session as it was).
 int EngineState::save_session(const std::string& path, std::vector<int32_t>& saved) {
@@ -6595,16 +6631,11 @@ int EngineState::save_session(const std::string& path, std::vector<int32_t>& sav
         strata::core::progress_at("writing a session file, MiB", (int64_t) (done >> 20));
         strata::core::progress_allow(0);   // a block moved: the ordinary watchdog limit again, and a beat
     };
-    // a step that blocks in one call: its explicit allowance, announced before it starts
-    auto blocking = [](const char* phase, uint64_t bytes) {
-        strata::core::progress_at(phase);
-        strata::core::progress_allow(strata::core::session_phase_limit_s(bytes));
-    };
     strata::core::progress_at("saving a session");
     if (!ver.wait_commit(err)) return die(err);
     strata::core::SessionFileIdentity id;
     try {
-        if (!session_identity(id, err, [&] { blocking("fingerprint", 2u << 20); }))
+        if (!session_identity(id, err, [] { session_blocking("fingerprint", 2u << 20); }))
             return refuse_save(err, strata::core::SessionError::io);
     } catch (const std::bad_alloc&) {
         return refuse_save("session identity: out of memory", strata::core::SessionError::memory);
@@ -6635,17 +6666,7 @@ int EngineState::save_session(const std::string& path, std::vector<int32_t>& sav
             sl.images = live_imgs.size();
             sl.kv_layers = (uint64_t) std::max<int64_t>(ss.qsa_alloc, 0) + 1;
         }
-        const uint64_t floor = (uint64_t) kConversationCacheMinFreeMib << 20;
-        auto admit = [&](uint64_t need, std::string& why) {
-            const auto mem = strata::core::sample_host_memory();
-            const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
-            if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
-            why = "not enough RAM to save the session (" +
-                  (need == UINT64_MAX ? std::string("unknown") : std::to_string(need >> 20)) +
-                  " MiB plus a floor of " + std::to_string((long long) kConversationCacheMinFreeMib) +
-                  " MiB needed, " + ram_note(mem) + ")";
-            return false;
-        };
+        auto admit = [](uint64_t need, std::string& why) { return admit_session_ram(need, "save the session", why); };
         std::vector<ConvCheckpoint> disk_checks;
         std::string why;
         if (!strata::core::session_save_checkpoints(checks, sl, admit, disk_checks, why))
@@ -6656,14 +6677,14 @@ int EngineState::save_session(const std::string& path, std::vector<int32_t>& sav
         strata::core::SavedConversation meta;
         std::vector<strata::core::SessionKvSource> sources;
         // the live running state comes off the device in one synchronous copy
-        blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
+        session_blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
         if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, mtp.kv_state(), err))
             return refuse_save(err, strata::core::SessionError::io);
         capture_ms = ms();
         strata::core::SessionWriteOptions wo;
         wo.min_free_bytes = (uint64_t) kSessionMinFreeMib << 20;
         wo.progress = moving;
-        wo.phase = blocking;
+        wo.phase = session_blocking;
         strata::core::SessionStatus st;
         if (!strata::core::session_file_write(path, meta, sources, id, bytes, err, wo, &st))
             return refuse_save(err, st.error);
@@ -6680,6 +6701,70 @@ int EngineState::save_session(const std::string& path, std::vector<int32_t>& sav
     return kOk;
 }
 
+int EngineState::capture_session(std::shared_ptr<SessionCopyData>& copy) {
+    using namespace strata::core;
+    if (dead) return kDead;
+    if (request_open || !live_ok || live.empty() || o.prompt_cache <= 0) {
+        session_error = "no complete session to copy";
+        return kUnavailable;
+    }
+    if (!live_imgs.empty()) return refuse("the conversation holds images");
+    const auto start = Clock::now();
+    if (!ver.wait_commit(err)) return die(err);
+    const bool same = copy && last_copy.lock() == copy;
+    ConversationKvReuse reuse;
+    try {
+        SessionFileIdentity id;
+        if (!session_identity(id, err, [] { session_blocking("fingerprint", 2u << 20); })) return refuse(err);
+        std::vector<ConvCheckpoint> selected;
+        const ConversationView view{live, live_imgs, selected, true};
+        if (same) {
+            reuse.captured_tokens = (int64_t) copy->image.live.ids.size();
+            reuse.unchanged_tokens = clean_tokens;
+            reuse.kv.swap(copy->image.kv);
+        }
+        // Price live state and K/V with no checkpoints yet. Retained capacity is already charged to this process.
+        size_t peak = 0;
+        const bool priced = conversation_snapshot_capture_bytes(reuse, view, ss, g, mtp.kv_state(), peak, err);
+        const size_t held = reuse.bytes();
+        if (same) reuse.kv.swap(copy->image.kv);
+        if (!priced) return refuse(err);
+        const size_t extra = peak - held;
+        // With empty SessionSaveLive the file preflight adds both copies of the chosen checkpoint and scratch.
+        auto admit = [extra](uint64_t checks_peak, std::string& why) {
+            return admit_session_ram(checks_peak > UINT64_MAX - extra ? UINT64_MAX : checks_peak + extra,
+                                     "copy the session", why);
+        };
+        if (!session_save_checkpoints(checks, {}, admit, selected, err)) return refuse(err);
+        for (auto& c : selected) c.pinned = false;   // the pin chooses the checkpoint but does not go on disk
+        auto captured = std::make_shared<SessionCopyData>();
+        captured->id = id;
+        if (same) {
+            reuse.kv.swap(copy->image.kv);
+            copy.reset();   // snapshot_save takes ownership even on failure
+        }
+        last_copy.reset();
+        clean_tokens = 0;
+        size_t reused = 0;
+        if (!conversation_snapshot_save(captured->image, view, ss, g, mtp.kv_state(), err, std::move(reuse), &reused))
+            return refuse(err);
+        copy = std::move(captured);
+        last_copy = copy;
+        clean_tokens = (int64_t) live.size();
+        std::fprintf(stderr, "strata serve: session copied %zu tokens, %zu bytes in RAM in %.1f ms (%zu bytes reused)\n",
+                     live.size(), copy->bytes(),
+                     std::chrono::duration<double, std::milli>(Clock::now() - start).count(), reused);
+        return kOk;
+    } catch (const std::bad_alloc&) {
+        // An exception while pricing borrowed K/V is still a preflight refusal, not a failed transfer.
+        if (same && copy && !reuse.kv.empty()) reuse.kv.swap(copy->image.kv);
+        return refuse("not enough RAM to copy the session");
+    } catch (const std::exception& e) {
+        if (same && copy && !reuse.kv.empty()) reuse.kv.swap(copy->image.kv);
+        return refuse(e.what());
+    }
+}
+
 // The serve loop's RESTORE: the file is checked whole against this engine before the first device write, so only a
 // transfer that fails after it can leave the session's state partial.
 int EngineState::load_session(const std::string& path, std::vector<int32_t>& restored) {
@@ -6694,17 +6779,13 @@ int EngineState::load_session(const std::string& path, std::vector<int32_t>& res
         strata::core::progress_at("reading a session file, MiB", (int64_t) (done >> 20));
         strata::core::progress_allow(0);   // a block moved: the ordinary watchdog limit again, and a beat
     };
-    auto blocking = [](const char* phase, uint64_t bytes) {
-        strata::core::progress_at(phase);
-        strata::core::progress_allow(strata::core::session_phase_limit_s(bytes));
-    };
     if (request_open) return refuse_load("a request is open: a session file is restored between requests");
     strata::core::progress_at("restoring a session");
     if (o.prompt_cache <= 0) return refuse_load("session files need --prompt-cache > 0");
     if (!ver.wait_commit(err)) return die(err);
     strata::core::SessionFileIdentity id;
     try {
-        if (!session_identity(id, err, [&] { blocking("fingerprint", 2u << 20); }))
+        if (!session_identity(id, err, [] { session_blocking("fingerprint", 2u << 20); }))
             return refuse_load(err, strata::core::SessionError::io);
     } catch (const std::bad_alloc&) {
         return refuse_load("session identity: out of memory", strata::core::SessionError::memory);
@@ -6719,15 +6800,7 @@ int EngineState::load_session(const std::string& path, std::vector<int32_t>& res
         // file size follows from them.  The RAM the parse needs at its peak is asked first.
         strata::core::SessionReadLimits limits;
         limits.progress = moving;
-        const uint64_t floor = (uint64_t) kConversationCacheMinFreeMib << 20;
-        limits.admit = [floor](uint64_t need, std::string& why) {
-            const auto mem = strata::core::sample_host_memory();
-            const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
-            if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
-            why = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
-                  std::to_string((long long) kConversationCacheMinFreeMib) + " MiB needed, " + ram_note(mem) + ")";
-            return false;
-        };
+        limits.admit = [](uint64_t need, std::string& why) { return admit_session_ram(need, "read it", why); };
         // at most the history this session holds (ctx - 1 tokens: a prompt of n < ctx, decode up to ctx - 1)
         if (!strata::core::conversation_session_read_limits(
                 limits, ss, g, mtp.kv_state(), (uint64_t) std::max<int64_t>(session_ctx - 1, 0),
@@ -6740,45 +6813,103 @@ int EngineState::load_session(const std::string& path, std::vector<int32_t>& res
         return refuse_load("not enough RAM to read the session", strata::core::SessionError::memory);
     }
     const double read_ms = ms();
+    const int status = restore_image(image, image, bytes, "file", path, restored);
+    if (status != kOk) return status;
+    std::fprintf(stderr, "strata serve: session restored %zu tokens, %zu checkpoints, %zu bytes from %s "
+                 "in %.1f ms (read+check %.1f ms)\n", live.size(), checks.size(), bytes, path.c_str(),
+                 ms(), read_ms);
+    return kOk;
+}
+
+int EngineState::install_session(const std::shared_ptr<SessionCopyData>& copy, std::vector<int32_t>& restored) {
+    if (dead) return kDead;
+    if (request_open) return refuse("a session copy is installed between requests");
+    if (!copy) return refuse("the session copy is empty");
+    if (o.prompt_cache <= 0) return refuse("session copies need --prompt-cache > 0");
+    if (model_fp != copy->id.model || config_fp != copy->id.config) return refuse("session copy identity mismatch");
+    const auto start = Clock::now();
+    if (!ver.wait_commit(err)) return die(err);
+    const auto& image = copy->image;
+    if (image.live.ids.size() >= (uint64_t) session_ctx || image.checkpoints.size() > (size_t) o.prompt_cache)
+        return refuse("session copy exceeds this session's limits");
+    // Duplicate only the metadata that file load takes by move, and allow for the caller's returned IDs.
+    strata::core::SavedConversation metadata;
+    size_t need = 2 * image.live.ids.size() * sizeof(int32_t) + image.checkpoints.size() * sizeof(ConvCheckpoint);
+    for (const auto& c : image.checkpoints) need += c.bytes();
+    try {
+        if (!admit_session_ram(need, "install the session", err)) return refuse(err);
+        metadata.live.ids = image.live.ids;
+        metadata.checkpoints = image.checkpoints;
+    } catch (const std::bad_alloc&) {
+        return refuse("not enough RAM to install the session");
+    }
+    const int status = restore_image(image, metadata, image.bytes(), "copy", "RAM", restored);
+    if (status != kOk) return status;
+    last_copy = copy;
+    clean_tokens = (int64_t) live.size();
+    std::fprintf(stderr, "strata serve: session installed %zu tokens from RAM in %.1f ms\n", live.size(),
+                 std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+    return kOk;
+}
+
+int EngineState::restore_image(const strata::core::SavedConversation& image, strata::core::SavedConversation& metadata,
+                               size_t bytes, const char* kind, const std::string& source,
+                               std::vector<int32_t>& restored) {
+    auto refuse_load = [&](const std::string& why, strata::core::SessionError kind = strata::core::SessionError::invalid) {
+        std::fprintf(stderr, "strata serve: session restore %s: %s\n", source.c_str(), why.c_str());
+        return refuse(std::string(strata::core::session_error_name(kind)) + ": " + why);
+    };
     // the whole image against this engine, still without any device write
-    blocking("validate", bytes);
+    session_blocking("validate", bytes);
     if (!strata::core::conversation_snapshot_validate(image, ss, g, mtp.kv_state(), err)) return refuse_load(err);
     // the caller keeps image identities the file does not hold (the image rows' fingerprints)
     if (!image.live.imgs.empty()) return refuse_load("the saved conversation holds images");
+    std::vector<int32_t> result;
+    try {
+        result = image.live.ids;   // prepare the caller's tokens before any device write
+    } catch (const std::bad_alloc&) {
+        return refuse_load("not enough RAM for the restored tokens", strata::core::SessionError::memory);
+    }
     // the elastic K/V (--kv-grow) maps only the cells it has grown to: make room for the file's cells
     if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce))
         return refuse_load("the K/V cannot grow to the saved conversation: no VRAM is left",
                            strata::core::SessionError::memory);
+    last_copy.reset();
+    clean_tokens = 0;
     live_ok = false;
     // host -> device in synchronous copies of the whole state: one bounded allowance
-    blocking("transfer", bytes);
-    if (strata::core::conversation_snapshot_restore(image, ss, g, mtp.kv_state(), err) !=
-        strata::core::ConversationRestore::restored) {
+    session_blocking("transfer", bytes);
+    bool transferred = false;
+    try {
+        transferred = strata::core::conversation_snapshot_restore(image, ss, g, mtp.kv_state(), err) ==
+                      strata::core::ConversationRestore::restored;
+    } catch (const std::bad_alloc&) {
+        err = "out of memory";
+    }
+    if (!transferred) {
         // validated above: a failure here is a transfer failure, after device writes began - never
         // decode from a partial state.  The conversation goes: the next request reads from token 0 and rewrites the
         // state it reads, unless the device itself failed
-        std::fprintf(stderr, "strata serve: session restore %s: transfer failed: %s\n", path.c_str(), err.c_str());
+        std::fprintf(stderr, "strata serve: session restore %s: transfer failed: %s\n", source.c_str(), err.c_str());
         live.clear();
         live_imgs.clear();
         checks.clear();
         tail_ckpt_len = -1;
-        const std::string why = "restoring the session file failed after the device state was changed: " + err;
+        const std::string why = std::string("restoring the session ") + kind +
+                                " failed after the device state was changed: " + err;
         if (const cudaError_t ce = cudaDeviceSynchronize(); ce != cudaSuccess)
             return die(why + " (" + cudaGetErrorString(ce) + ")");
         (void) cudaGetLastError();
         session_error = why;
         return kInvalidated;
     }
-    live = std::move(image.live.ids);
-    live_imgs = std::move(image.live.imgs);
-    checks = std::move(image.checkpoints);
+    live = std::move(metadata.live.ids);
+    live_imgs = std::move(metadata.live.imgs);
+    checks = std::move(metadata.checkpoints);
     for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
     live_ok = true;
     nan_flush = false;   // #879: the file replaced the poisoned session
-    std::fprintf(stderr, "strata serve: session restored %zu tokens, %zu checkpoints, %zu bytes from %s "
-                 "in %.1f ms (read+check %.1f ms)\n", live.size(), checks.size(), bytes, path.c_str(),
-                 ms(), read_ms);
-    restored = live;
+    restored = std::move(result);
     return kOk;
 }
 
@@ -6941,6 +7072,44 @@ int Session::save(const std::string& path, std::vector<int32_t>& tokens) {
 
 int Session::load(const std::string& path, std::vector<int32_t>& tokens) {
     return engine_ != nullptr ? engine_->state_->s.load_session(path, tokens) : kDead;
+}
+
+int Session::capture(SessionCopy& copy) {
+    return engine_ != nullptr ? engine_->state_->s.capture_session(copy.data_) : kDead;
+}
+
+int Session::install(const SessionCopy& copy, std::vector<int32_t>& tokens) {
+    return engine_ != nullptr ? engine_->state_->s.install_session(copy.data_, tokens) : kDead;
+}
+
+size_t SessionCopy::bytes() const { return data_ ? data_->bytes() : 0; }
+
+const std::vector<int32_t>& SessionCopy::tokens() const {
+    static const std::vector<int32_t> empty;
+    return data_ ? data_->image.live.ids : empty;
+}
+
+int SessionCopy::write(const std::string& path, std::string& error) const {
+    if (!data_) {
+        error = "the session copy is empty";
+        return kRefused;
+    }
+    const auto start = Clock::now();
+    core::SessionWriteOptions options;
+    options.min_free_bytes = (uint64_t) kSessionMinFreeMib << 20;
+    core::SessionStatus status;
+    size_t written = 0;
+    if (!core::session_file_write(path, data_->image, data_->id, written, error, options, &status)) {
+        error = std::string(core::session_error_name(status.error)) + ": " + error;
+        return kRefused;
+    }
+    if (status.dir_flush_unsupported)
+        std::fprintf(stderr, "strata serve: session saved to %s; this filesystem cannot flush a "
+                             "folder, so the new name is not flushed\n", path.c_str());
+    std::fprintf(stderr, "strata serve: session copy written %zu tokens, %zu bytes to %s in %.1f ms\n",
+                 tokens().size(), written, path.c_str(),
+                 std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+    return kOk;
 }
 
 int64_t Session::ctx() const { return ctx_; }

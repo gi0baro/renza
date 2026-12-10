@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -535,12 +536,23 @@ void strata_session_invalidate(renza_session* s) {
     clear_pending(*b);
 }
 
-int strata_session_save(renza_session* s, const char* path, char* err, size_t errlen) {
-    StrataSession* b = backend(s);
+struct renza_snapshot {
+    program::SessionCopy copy;
+    SavedTail tail;
+};
+
+static int check_live(StrataSession* b, char* err, size_t errlen) {
     if (b->engine->engine->dead()) {
         set_err(err, errlen, b->engine->engine->dead_message());
         return RENZA_ENGINE_DEAD;
     }
+    return RENZA_OK;
+}
+
+static int prepare_save(renza_session* s, char* err, size_t errlen) {
+    StrataSession* b = backend(s);
+    const int rc = check_live(b, err, errlen);
+    if (rc != RENZA_OK) return rc;
     if (!s->checkpoint_valid || b->engine->prompt_cache <= 0) {
         set_err(err, errlen, "the session is not at a state it can save");
         return RENZA_UNAVAILABLE;
@@ -550,8 +562,12 @@ int strata_session_save(renza_session* s, const char* path, char* err, size_t er
         return RENZA_ERROR;
     }
     end_request(*b);
-    std::vector<int32_t> saved;
-    const int status = b->session->save(path, saved);
+    return RENZA_OK;
+}
+
+static int saved_tail(renza_session* s, int status, const std::vector<int32_t>& saved,
+                      SavedTail& tail, char* err, size_t errlen) {
+    StrataSession* b = backend(s);
     if (status != program::kOk) set_err(err, errlen, b->session->error());
     if (status == program::kDead) {
         s->checkpoint_valid = false;
@@ -561,25 +577,123 @@ int strata_session_save(renza_session* s, const char* path, char* err, size_t er
     if (status == program::kUnavailable) return RENZA_UNAVAILABLE;
     if (status != program::kOk) return RENZA_ERROR;
     const int unread = b->pending ? 1 : 0;
-    std::string why;
-    if ((int) saved.size() + unread != s->tokens.len || !std::equal(saved.begin(), saved.end(), s->tokens.v))
-        why = "the engine saved another history than the session's";
-    SavedTail tail = {};
+    if ((int64_t) saved.size() + unread != s->tokens.len || !std::equal(saved.begin(), saved.end(), s->tokens.v)) {
+        set_err(err, errlen, "the engine saved another history than the session's");
+        return RENZA_ERROR;
+    }
     std::memcpy(tail.magic, kSavedTailMagic, sizeof tail.magic);
     tail.unread = unread;
     tail.token = unread ? s->tokens.v[s->tokens.len - 1] : 0;
-    if (why.empty() && append_tail(path, tail, why)) return RENZA_OK;
+    return RENZA_OK;
+}
+
+static int finish_file(const char* path, const SavedTail& tail, char* err, size_t errlen) {
+    std::string why;
+    if (append_tail(path, tail, why)) return RENZA_OK;
     std::remove(path);
     set_err(err, errlen, why);
     return RENZA_ERROR;
 }
 
+int strata_session_save(renza_session* s, const char* path, char* err, size_t errlen) {
+    int rc = prepare_save(s, err, errlen);
+    if (rc != RENZA_OK) return rc;
+    std::vector<int32_t> saved;
+    const int status = backend(s)->session->save(path, saved);
+    SavedTail tail = {};
+    rc = saved_tail(s, status, saved, tail, err, errlen);
+    if (rc == RENZA_OK) return finish_file(path, tail, err, errlen);
+    if (status == program::kOk) std::remove(path);
+    return rc;
+}
+
+int strata_session_capture(renza_session* s, renza_snapshot** snap, char* err, size_t errlen) {
+    int rc = prepare_save(s, err, errlen);
+    if (rc != RENZA_OK) return rc;
+    if (!*snap) *snap = new (std::nothrow) renza_snapshot{};
+    if (!*snap) {
+        set_err(err, errlen, "cannot allocate the session snapshot");
+        return RENZA_ERROR;
+    }
+    renza_snapshot& dst = **snap;
+    const int status = backend(s)->session->capture(dst.copy);
+    rc = saved_tail(s, status, dst.copy.tokens(), dst.tail, err, errlen);
+    if (rc != RENZA_OK && (status == program::kOk || dst.copy.bytes() == 0)) {
+        // A replaced image with the wrong history, or a failed capture that surrendered the old image.
+        delete *snap;
+        *snap = nullptr;
+    }
+    return rc;
+}
+
+size_t strata_snapshot_bytes(const renza_snapshot* snap) {
+    return snap ? sizeof(*snap) + snap->copy.bytes() : 0;
+}
+
+void strata_snapshot_free(renza_snapshot* snap) { delete snap; }
+
+int strata_snapshot_write(const renza_snapshot* snap, const char* path, char* err, size_t errlen) {
+    if (!snap) {
+        set_err(err, errlen, "missing session snapshot");
+        return RENZA_ERROR;
+    }
+    std::string why;
+    if (snap->copy.write(path, why) != program::kOk) {
+        set_err(err, errlen, why);
+        return RENZA_ERROR;
+    }
+    return finish_file(path, snap->tail, err, errlen);
+}
+
+static int settle_restore(renza_session* s, int status, std::vector<int32_t>& ids, const SavedTail& tail,
+                          char* err, size_t errlen) {
+    StrataSession* b = backend(s);
+    if (status != program::kOk) set_err(err, errlen, b->session->error());
+    switch (status) {
+    case program::kOk:
+        break;
+    case program::kDead:
+        s->checkpoint_valid = false;
+        clear_pending(*b);
+        return RENZA_ENGINE_DEAD;
+    case program::kInvalidated:
+        renza_session_book_invalidate(s);
+        clear_pending(*b);
+        return RENZA_ERROR;
+    default:   // refused: Strata's state is as it was
+        return RENZA_ERROR;
+    }
+    if ((int64_t) ids.size() + tail.unread >= s->ctx) {
+        strata_session_invalidate(s);
+        set_err(err, errlen, "the saved history does not fit this session");
+        return RENZA_ERROR;
+    }
+    if (tail.unread) ids.push_back(tail.token);
+    clear_pending(*b);
+    renza_session_book_assign(s, ids.data(), (int) ids.size(), nullptr, 0);
+    s->checkpoint_valid = true;
+    b->pending = tail.unread == 1;
+    return RENZA_OK;
+}
+
+int strata_session_install(renza_session* s, const renza_snapshot* snap, char* err, size_t errlen) {
+    StrataSession* b = backend(s);
+    const int rc = check_live(b, err, errlen);
+    if (rc != RENZA_OK) return rc;
+    if (!snap) {
+        set_err(err, errlen, "missing session snapshot");
+        return RENZA_ERROR;
+    }
+    end_request(*b);
+    std::vector<int32_t> ids;
+    const int status = b->session->install(snap->copy, ids);
+    return settle_restore(s, status, ids, snap->tail, err, errlen);
+}
+
 int strata_session_load(renza_session* s, std::FILE* fp, uint64_t bytes, char* err, size_t errlen) {
     StrataSession* b = backend(s);
-    if (b->engine->engine->dead()) {
-        set_err(err, errlen, b->engine->engine->dead_message());
-        return RENZA_ENGINE_DEAD;
-    }
+    const int rc = check_live(b, err, errlen);
+    if (rc != RENZA_OK) return rc;
     if (bytes < sizeof(SavedTail)) {
         set_err(err, errlen, "not a saved session (too short)");
         return RENZA_ERROR;
@@ -616,32 +730,7 @@ int strata_session_load(renza_session* s, std::FILE* fp, uint64_t bytes, char* e
     std::vector<int32_t> ids;
     const int status = b->session->load(path, ids);
     unlink(path);
-    if (status != program::kOk) set_err(err, errlen, b->session->error());
-    switch (status) {
-    case program::kOk:
-        break;
-    case program::kDead:
-        s->checkpoint_valid = false;
-        clear_pending(*b);
-        return RENZA_ENGINE_DEAD;
-    case program::kInvalidated:
-        renza_session_book_invalidate(s);
-        clear_pending(*b);
-        return RENZA_ERROR;
-    default:   // refused: Strata's state is as it was
-        return RENZA_ERROR;
-    }
-    if ((int64_t) ids.size() + tail.unread >= s->ctx) {
-        strata_session_invalidate(s);
-        set_err(err, errlen, "the saved history does not fit this session");
-        return RENZA_ERROR;
-    }
-    if (tail.unread) ids.push_back(tail.token);
-    clear_pending(*b);
-    renza_session_book_assign(s, ids.data(), (int) ids.size(), nullptr, 0);
-    s->checkpoint_valid = true;
-    b->pending = tail.unread == 1;
-    return RENZA_OK;
+    return settle_restore(s, status, ids, tail, err, errlen);
 }
 
 int renza_strata_open_status(bool* printed) {

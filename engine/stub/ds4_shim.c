@@ -794,16 +794,49 @@ int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count
     return 1;
 }
 
-/* The payload is the file renza_session_save writes. */
-int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
-                              char *err, size_t errlen) {
+/* A snapshot's ptr is a renza_snapshot, not payload bytes, and len the host
+ * bytes it holds, not a payload size.  After a failed save, len == 0 means no
+ * copy is left (the fields are zero); otherwise the previous copy is intact. */
+int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *err, size_t errlen) {
+    if (!s || !snap) {
+        shim_set_err(err, errlen, "invalid session snapshot capture");
+        return 1;
+    }
+    renza_snapshot *copy = (renza_snapshot *)snap->ptr;
+    const int rc = renza_session_capture(s->session, &copy, err, errlen);
+    snap->ptr = (uint8_t *)copy;
+    snap->len = snap->cap = renza_snapshot_bytes(copy);
+    return rc == RENZA_OK ? 0 : 1;
+}
+
+int ds4_session_load_snapshot(ds4_session *s, const ds4_session_snapshot *snap, char *err, size_t errlen) {
+    if (!s || !snap || !snap->ptr) {
+        shim_set_err(err, errlen, "invalid session snapshot load");
+        return 1;
+    }
+    s->has_held = false;
+    const int rc = renza_session_install(s->session, (const renza_snapshot *)snap->ptr, err, errlen);
+    refresh_tokens_view(s);
+    return rc == RENZA_OK ? 0 : 1;
+}
+
+void ds4_session_snapshot_free(ds4_session_snapshot *snap) {
+    if (!snap) return;
+    renza_snapshot_free((renza_snapshot *)snap->ptr);
+    memset(snap, 0, sizeof(*snap));
+}
+
+/* The payload is the file renza_session_save writes; renza_snapshot_write
+ * writes the same bytes from a snapshot. */
+static int stage_payload(ds4_session *s, const renza_snapshot *copy, ds4_session_payload_file *out,
+                         char *err, size_t errlen) {
     if (!out) {
         shim_set_err(err, errlen, "invalid session payload staging request");
         return 1;
     }
     memset(out, 0, sizeof(*out));
-    if (!s) {
-        shim_set_err(err, errlen, "missing session");
+    if (!s && !copy) {
+        shim_set_err(err, errlen, "missing session or snapshot");
         return 1;
     }
     char path[sizeof(STAGED_PAYLOAD_TEMPLATE)];
@@ -814,7 +847,9 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
         return 1;
     }
     close(fd);
-    if (renza_session_save(s->session, path, err, errlen) != RENZA_OK) {
+    const int rc = copy ? renza_snapshot_write(copy, path, err, errlen) :
+                          renza_session_save(s->session, path, err, errlen);
+    if (rc != RENZA_OK) {
         unlink(path);
         return 1;
     }
@@ -828,6 +863,16 @@ int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
     if (!out->path) shim_die_oom();
     out->bytes = (uint64_t)st.st_size;
     return 0;
+}
+
+int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out,
+                              char *err, size_t errlen) {
+    return stage_payload(s, NULL, out, err, errlen);
+}
+
+int ds4_session_snapshot_stage_payload(const ds4_session_snapshot *snap, ds4_session_payload_file *out,
+                                       char *err, size_t errlen) {
+    return stage_payload(NULL, snap ? (const renza_snapshot *)snap->ptr : NULL, out, err, errlen);
 }
 
 int ds4_session_write_staged_payload(const ds4_session_payload_file *payload,

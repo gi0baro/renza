@@ -149,7 +149,7 @@ void renza_session_invalidate(renza_session *s) {
     renza_session_book_invalidate(s);
 }
 
-int renza_session_save(renza_session *s, const char *path, char *err, size_t errlen) {
+static int can_save(const renza_session *s, char *err, size_t errlen) {
     if (!s->checkpoint_valid) {
         renza_set_err(err, errlen, "the session is not at a state it can save");
         return RENZA_UNAVAILABLE;
@@ -158,15 +158,19 @@ int renza_session_save(renza_session *s, const char *path, char *err, size_t err
         renza_set_err(err, errlen, "a session holding images is not saved");
         return RENZA_ERROR;
     }
+    return RENZA_OK;
+}
+
+static int write_history(const renza_tokens *tokens, const char *path, char *err, size_t errlen) {
     FILE *fp = fopen(path, "wb");
     if (!fp) {
         renza_set_err(err, errlen, "cannot create the saved session");
         return RENZA_ERROR;
     }
-    const uint32_t n = (uint32_t)s->tokens.len;
+    const uint32_t n = (uint32_t)tokens->len;
     bool ok = fwrite(STUB_SAVED_MAGIC, sizeof(STUB_SAVED_MAGIC), 1, fp) == 1 &&
               fwrite(&n, sizeof(n), 1, fp) == 1 &&
-              (n == 0 || fwrite(s->tokens.v, sizeof(int), n, fp) == n);
+              (n == 0 || fwrite(tokens->v, sizeof(int), n, fp) == n);
     if (fclose(fp) != 0) ok = false;
     if (!ok) {
         remove(path);
@@ -174,6 +178,68 @@ int renza_session_save(renza_session *s, const char *path, char *err, size_t err
         return RENZA_ERROR;
     }
     return RENZA_OK;
+}
+
+int renza_session_save(renza_session *s, const char *path, char *err, size_t errlen) {
+    const int rc = can_save(s, err, errlen);
+    return rc == RENZA_OK ? write_history(&s->tokens, path, err, errlen) : rc;
+}
+
+static void install_history(renza_session *s, const int *ids, int n) {
+    renza_session_book_assign(s, ids, n, NULL, 0);
+    s->checkpoint_valid = true;
+}
+
+struct renza_snapshot {
+    renza_tokens tokens;
+};
+
+static int snapshot_support(char *err, size_t errlen) {
+    const char *disabled = getenv("RENZA_STUB_NO_SNAPSHOTS");
+    if (disabled && !strcmp(disabled, "1")) {
+        renza_set_err(err, errlen, "session snapshots disabled on the stub");
+        return RENZA_UNAVAILABLE;
+    }
+    return RENZA_OK;
+}
+
+int renza_session_capture(renza_session *s, renza_snapshot **snap, char *err, size_t errlen) {
+    int rc = snapshot_support(err, errlen);
+    if (rc != RENZA_OK) return rc;
+    rc = can_save(s, err, errlen);
+    if (rc != RENZA_OK) return rc;
+    if (!*snap) *snap = renza_xcalloc(1, sizeof(**snap));
+    renza_tokens_copy(&(*snap)->tokens, &s->tokens);
+    return RENZA_OK;
+}
+
+int renza_session_install(renza_session *s, const renza_snapshot *snap, char *err, size_t errlen) {
+    const int rc = snapshot_support(err, errlen);
+    if (rc != RENZA_OK) return rc;
+    if (!snap) {
+        renza_set_err(err, errlen, "missing session snapshot");
+        return RENZA_ERROR;
+    }
+    install_history(s, snap->tokens.v, snap->tokens.len);
+    return RENZA_OK;
+}
+
+int renza_snapshot_write(const renza_snapshot *snap, const char *path, char *err, size_t errlen) {
+    if (!snap) {
+        renza_set_err(err, errlen, "missing session snapshot");
+        return RENZA_ERROR;
+    }
+    return write_history(&snap->tokens, path, err, errlen);
+}
+
+size_t renza_snapshot_bytes(const renza_snapshot *snap) {
+    return snap ? sizeof(*snap) + (size_t)snap->tokens.cap * sizeof(int) : 0;
+}
+
+void renza_snapshot_free(renza_snapshot *snap) {
+    if (!snap) return;
+    renza_tokens_free(&snap->tokens);
+    free(snap);
 }
 
 int renza_session_load(renza_session *s, FILE *fp, uint64_t bytes, char *err, size_t errlen) {
@@ -191,8 +257,7 @@ int renza_session_load(renza_session *s, FILE *fp, uint64_t bytes, char *err, si
         renza_set_err(err, errlen, "the saved session is truncated");
         return RENZA_ERROR;
     }
-    renza_session_book_assign(s, ids, (int)n, NULL, 0);
-    s->checkpoint_valid = true;
+    install_history(s, ids, (int)n);
     free(ids);
     return RENZA_OK;
 }

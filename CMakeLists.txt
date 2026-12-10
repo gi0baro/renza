@@ -130,12 +130,16 @@ target_compile_definitions(renza-server-tests PRIVATE DS4_SERVER_TEST)
 target_compile_options(renza-server-tests PRIVATE ${RENZA_C_FLAGS} -Wno-unused-function)
 target_link_libraries(renza-server-tests PRIVATE renza_server renza_engine)
 
-# The shim's generation over a fake decode defined by the test (no stub engine).
-add_executable(renza-shim-tests engine/stub/shim_test.c engine/stub/ds4_shim.c engine/renza_common.c)
+# The shim over the stub's saved histories, with fake generation in the test.
+add_executable(renza-shim-tests engine/stub/shim_test.c)
 target_include_directories(renza-shim-tests PRIVATE server ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/engine)
 target_compile_options(renza-shim-tests PRIVATE ${RENZA_C_FLAGS})
-target_link_libraries(renza-shim-tests PRIVATE renza_text)
+target_link_libraries(renza-shim-tests PRIVATE renza_server renza_engine)
+target_link_options(renza-shim-tests PRIVATE
+    -Wl,--wrap=renza_engine_open -Wl,--wrap=renza_engine_close -Wl,--wrap=renza_engine_spec
+    -Wl,--wrap=renza_session_create -Wl,--wrap=renza_session_sync_multimodal -Wl,--wrap=renza_session_decode
+    -Wl,--wrap=renza_session_save -Wl,--wrap=renza_session_load)
 
 add_executable(renza-stub-tests engine/stub/stub_test.c)
 target_compile_options(renza-stub-tests PRIVATE ${RENZA_C_FLAGS})
@@ -145,7 +149,6 @@ add_executable(renza-text-tests engine/stub/text_test.c)
 target_compile_options(renza-text-tests PRIVATE ${RENZA_C_FLAGS})
 target_link_libraries(renza-text-tests PRIVATE renza_engine)
 
-add_test(NAME renza-server-tests COMMAND renza-server-tests)
 add_test(NAME renza-stub-tests COMMAND renza-stub-tests)
 add_test(NAME renza-text-tests COMMAND renza-text-tests)
 add_test(NAME renza-shim-tests COMMAND renza-shim-tests)
@@ -230,3 +233,6 @@ target_compile_options(renza-kvstore-tests PRIVATE ${RENZA_C_FLAGS})
 target_link_libraries(renza-kvstore-tests PRIVATE renza_server renza_engine)
 add_test(NAME renza-kvstore-tests COMMAND renza-kvstore-tests "${RENZA_TOKENIZER_GGUF}")
 set_tests_properties(renza-kvstore-tests PROPERTIES SKIP_RETURN_CODE 77)
+
+# The server's tests; those of the KV store's RAM copies read the tokenizer from the native GGUF.
+add_test(NAME renza-server-tests COMMAND renza-server-tests "${RENZA_TOKENIZER_GGUF}")

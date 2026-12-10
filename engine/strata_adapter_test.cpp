@@ -73,6 +73,7 @@ struct Fake {
     int load_status = program::kOk;
     int saves = 0;
     int loads = 0;
+    int capture_refusal = 0;   // 1: refuse and keep the copy passed, 2: refuse after emptying it
 };
 
 Fake* fake = nullptr;
@@ -269,6 +270,42 @@ int Session::load(const std::string& path, std::vector<int32_t>& tokens) {
     std::fclose(f);
     st.live = tokens = ids;
     return kOk;
+}
+
+struct SessionCopyData {
+    std::vector<int32_t> ids;
+};
+
+int Session::capture(SessionCopy& copy) {
+    const Fake& st = *engine_->state_;
+    if (st.request_open || st.live.empty()) return kUnavailable;
+    if (st.capture_refusal) {
+        if (st.capture_refusal == 2) copy.data_.reset();
+        return kRefused;
+    }
+    copy.data_ = std::make_shared<SessionCopyData>(SessionCopyData{st.live});
+    return kOk;
+}
+
+int Session::install(const SessionCopy& copy, std::vector<int32_t>& ids) {
+    Fake& st = *engine_->state_;
+    if (st.request_open) return kRefused;
+    st.live = ids = copy.tokens();
+    return kOk;
+}
+
+const std::vector<int32_t>& SessionCopy::tokens() const {
+    static const std::vector<int32_t> empty;
+    return data_ ? data_->ids : empty;
+}
+
+size_t SessionCopy::bytes() const { return tokens().size() * sizeof(int32_t); }
+
+int SessionCopy::write(const std::string& path, std::string&) const {
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return kRefused;
+    const bool ok = std::fwrite(tokens().data(), sizeof(int32_t), tokens().size(), f) == tokens().size();
+    return std::fclose(f) == 0 && ok ? kOk : kRefused;
 }
 
 int64_t Session::ctx() const { return ctx_; }
@@ -553,6 +590,9 @@ void test_images_rewind_dead() {
     char err[256];
     CHECK(strata_session_sync_multimodal(o.session, &prompt, &image, 1, err, sizeof err) == RENZA_OK);
     CHECK(renza_session_has_vision_state(o.session));
+    renza_snapshot* snap = nullptr;
+    CHECK(renza_session_capture(o.session, &snap, err, sizeof err) == RENZA_ERROR);
+    CHECK(!snap && fake->request_open);
     // the rows need only live for the call: a fed token re-syncs them from the adapter's copy
     std::memset(rows, 0, sizeof rows);
     renza_sampling sampling = {};
@@ -570,6 +610,8 @@ void test_images_rewind_dead() {
     CHECK(fake->invalidates == 1 && renza_session_pos(o.session) == 0);
 
     fake->dead = true;
+    CHECK(renza_session_capture(o.session, &snap, err, sizeof err) == RENZA_ENGINE_DEAD);
+    CHECK(renza_session_install(o.session, snap, err, sizeof err) == RENZA_ENGINE_DEAD);
     CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_ENGINE_DEAD);
     CHECK(std::strcmp(err, "fake failure") == 0);
     renza_strata_request_stats stats;
@@ -630,6 +672,9 @@ void test_save_unavailable() {
     const std::string path = temp_path("unavailable");
     char err[256];
     CHECK(strata_session_save(o.session, path.c_str(), err, sizeof err) == RENZA_UNAVAILABLE);
+    renza_snapshot* snap = nullptr;
+    CHECK(renza_session_capture(o.session, &snap, err, sizeof err) == RENZA_UNAVAILABLE && !snap);
+    CHECK(renza_session_install(o.session, snap, err, sizeof err) == RENZA_ERROR);
     SaveInProgress in_progress{o.session, path};
     renza_session_set_progress(o.session, save_in_progress, &in_progress);
     renza_tokens prompt = tokens_of({1, 2, 3, 4});
@@ -645,6 +690,7 @@ void test_save_unavailable() {
     o = open_engine(no_cache, 2);
     CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
     CHECK(strata_session_save(o.session, path.c_str(), err, sizeof err) == RENZA_UNAVAILABLE);
+    CHECK(renza_session_capture(o.session, &snap, err, sizeof err) == RENZA_UNAVAILABLE && !snap);
     CHECK(fake->saves == 0 && fake->request_open && file_bytes(path).empty());
     renza_tokens_free(&prompt);
     close_engine(o);
@@ -692,6 +738,60 @@ void test_save_load_round_trip() {
     close_engine(o);
 }
 
+void test_snapshot_unread() {
+    Opened o = open_engine(nullptr, 0);
+    renza_tokens prompt = tokens_of({1, 2, 3, 4});
+    renza_snapshot* snap = nullptr;
+    char err[128];
+    CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
+    CHECK(renza_session_capture(o.session, &snap, err, sizeof err) == RENZA_OK && renza_snapshot_bytes(snap) > 0);
+    const std::string saved = temp_path("live"), written = temp_path("copy");
+    CHECK(strata_session_save(o.session, saved.c_str(), err, sizeof err) == RENZA_OK);
+    renza_tokens_push(&prompt, 5);
+    CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
+    CHECK(renza_snapshot_write(snap, written.c_str(), err, sizeof err) == RENZA_OK);
+    CHECK(file_bytes(written) == file_bytes(saved));
+    CHECK(renza_session_install(o.session, snap, err, sizeof err) == RENZA_OK);
+    CHECK(history(o.session) == (std::vector<int>{1, 2, 3, 4}));
+    renza_sampling sampling = {};
+    int out[4];
+    CHECK(strata_session_decode(o.session, RENZA_TOKEN_NONE, &sampling, 8, out, 4, err, sizeof err) == 3);
+    renza_snapshot_free(snap);
+    renza_tokens_free(&prompt);
+    std::remove(written.c_str());
+    std::remove(saved.c_str());
+    close_engine(o);
+}
+
+void test_snapshot_capture_refused() {
+    Opened o = open_engine(nullptr, 0);
+    renza_tokens prompt = tokens_of({1, 2, 3, 4});
+    renza_snapshot* snap = nullptr;
+    char err[128];
+    CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
+    CHECK(renza_session_capture(o.session, &snap, err, sizeof err) == RENZA_OK);
+    const std::string first = temp_path("first"), kept = temp_path("kept");
+    CHECK(renza_snapshot_write(snap, first.c_str(), err, sizeof err) == RENZA_OK);
+    renza_tokens_push(&prompt, 5);
+    CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
+    // refused with the previous copy kept: the same snapshot, still with the first capture's unread token
+    fake->capture_refusal = 1;
+    renza_snapshot* const previous = snap;
+    CHECK(renza_session_capture(o.session, &snap, err, sizeof err) == RENZA_ERROR && snap == previous);
+    CHECK(renza_snapshot_write(snap, kept.c_str(), err, sizeof err) == RENZA_OK);
+    CHECK(file_bytes(kept) == file_bytes(first));
+    // refused after the engine gave the previous copy up: no snapshot is left
+    fake->capture_refusal = 2;
+    CHECK(renza_session_capture(o.session, &snap, err, sizeof err) == RENZA_ERROR && !snap);
+    // a first capture that is refused leaves none either
+    fake->capture_refusal = 1;
+    CHECK(renza_session_capture(o.session, &snap, err, sizeof err) == RENZA_ERROR && !snap);
+    renza_tokens_free(&prompt);
+    std::remove(first.c_str());
+    std::remove(kept.c_str());
+    close_engine(o);
+}
+
 void test_load_refused() {
     Opened o = open_engine(nullptr, 0);
     renza_tokens prompt = tokens_of({1, 2, 3, 4});
@@ -726,6 +826,17 @@ void test_load_refused() {
     CHECK(strata_session_sync(o.session, &prompt, err, sizeof err) == RENZA_OK);
     renza_tokens_free(&prompt);
     close_engine(o);
+}
+
+void test_deepseek_snapshots_unavailable() {
+    renza_engine e{};
+    e.family = RENZA_MODEL_DEEPSEEK41;
+    renza_session s{};
+    s.engine = &e;
+    renza_snapshot* snap = nullptr;
+    char err[128];
+    CHECK(renza_session_capture(&s, &snap, err, sizeof err) == RENZA_UNAVAILABLE && !snap);
+    CHECK(renza_session_install(&s, snap, err, sizeof err) == RENZA_UNAVAILABLE);
 }
 
 void test_deepseek_metadata() {
@@ -821,6 +932,7 @@ void run(const char* name, void (*test)()) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    test_deepseek_snapshots_unavailable();
     test_deepseek_metadata();
     if (failures) return 1;
     gguf = argc > 1 ? argv[1] : "";
@@ -847,6 +959,8 @@ int main(int argc, char** argv) {
     test_images_rewind_dead();
     run("save refused when not idle", test_save_unavailable);
     run("save and load round trip", test_save_load_round_trip);
+    run("snapshot freezes unread token", test_snapshot_unread);
+    run("refused capture keeps the previous snapshot or leaves none", test_snapshot_capture_refused);
     run("load refused (identity mismatch), session still usable", test_load_refused);
     if (failures) {
         std::fprintf(stderr, "renza-adapter-tests: %d failed\n", failures);

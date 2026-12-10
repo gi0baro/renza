@@ -1,6 +1,7 @@
-/* The ds4 shim's generation (sample / eval / eval_speculative and the held
- * token) over a fake renza engine defined here, whose decode drafts: a window
- * holds min(budget, cap, spec) tokens, each the previous token plus one. */
+/* The ds4 shim over the stub engine: generation (sample / eval /
+ * eval_speculative and the held token) with the engine's decode replaced by a
+ * fake that drafts (a window holds min(budget, cap, spec) tokens, each the
+ * previous token plus one), saved payloads and snapshots. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,7 +38,7 @@ static struct {
     uint64_t load_bytes;
 } fake;
 
-int renza_engine_open(renza_engine **out, const renza_engine_options *opt,
+int __wrap_renza_engine_open(renza_engine **out, const renza_engine_options *opt,
                       char *err, size_t errlen) {
     (void)err;
     (void)errlen;
@@ -50,63 +51,16 @@ int renza_engine_open(renza_engine **out, const renza_engine_options *opt,
     return RENZA_OK;
 }
 
-void renza_engine_close(renza_engine *e) {
+void __wrap_renza_engine_close(renza_engine *e) {
     free(e);
 }
 
-int renza_engine_vocab_size(const renza_engine *e) {
-    (void)e;
-    return 0;
-}
-
-int renza_engine_embd_dim(const renza_engine *e) {
-    (void)e;
-    return 0;
-}
-
-int renza_engine_layer_count(const renza_engine *e) {
-    (void)e;
-    return 0;
-}
-
-int renza_engine_prefill_chunk(const renza_engine *e) {
-    (void)e;
-    return 0;
-}
-
-int renza_engine_spec(const renza_engine *e) {
+int __wrap_renza_engine_spec(const renza_engine *e) {
     (void)e;
     return FAKE_SPEC;
 }
 
-bool renza_engine_has_vision(const renza_engine *e) {
-    (void)e;
-    return false;
-}
-
-int renza_engine_vision_encode_memory(renza_engine *e, const uint8_t *encoded,
-                                      size_t encoded_len, renza_vision_embedding *out,
-                                      char *err, size_t errlen) {
-    (void)e;
-    (void)encoded;
-    (void)encoded_len;
-    (void)out;
-    renza_set_err(err, errlen, "no encoder");
-    return RENZA_ERROR;
-}
-
-int renza_prompt_append_vision(const renza_engine *e, renza_tokens *prompt,
-                               renza_vision_span *span, renza_vision_embedding *embedding,
-                               char *err, size_t errlen) {
-    (void)e;
-    (void)prompt;
-    (void)span;
-    (void)embedding;
-    renza_set_err(err, errlen, "no encoder");
-    return RENZA_ERROR;
-}
-
-int renza_session_create(renza_session **out, renza_engine *e, int ctx_size,
+int __wrap_renza_session_create(renza_session **out, renza_engine *e, int ctx_size,
                          char *err, size_t errlen) {
     (void)e;
     (void)err;
@@ -116,11 +70,7 @@ int renza_session_create(renza_session **out, renza_engine *e, int ctx_size,
     return RENZA_OK;
 }
 
-void renza_session_free(renza_session *s) {
-    renza_session_book_free(s);
-}
-
-int renza_session_sync_multimodal(renza_session *s, const renza_tokens *prompt,
+int __wrap_renza_session_sync_multimodal(renza_session *s, const renza_tokens *prompt,
                                   const renza_vision_span *images, size_t image_count,
                                   char *err, size_t errlen) {
     (void)err;
@@ -131,7 +81,7 @@ int renza_session_sync_multimodal(renza_session *s, const renza_tokens *prompt,
     return RENZA_OK;
 }
 
-int renza_session_decode(renza_session *s, int token, const renza_sampling *sampling,
+int __wrap_renza_session_decode(renza_session *s, int token, const renza_sampling *sampling,
                          int budget, int *out, int cap, char *err, size_t errlen) {
     fake.decodes++;
     fake.token = token;
@@ -156,41 +106,21 @@ int renza_session_decode(renza_session *s, int token, const renza_sampling *samp
     return n;
 }
 
-void renza_session_rewind(renza_session *s, int pos) {
-    renza_session_book_rewind(s, pos);
-}
+int __real_renza_session_save(renza_session *, const char *, char *, size_t);
+int __real_renza_session_load(renza_session *, FILE *, uint64_t, char *, size_t);
 
-void renza_session_invalidate(renza_session *s) {
-    renza_session_book_invalidate(s);
-}
-
-/* A saved session here: the history's length, then its ids. */
-int renza_session_save(renza_session *s, const char *path, char *err, size_t errlen) {
+int __wrap_renza_session_save(renza_session *s, const char *path, char *err, size_t errlen) {
     snprintf(fake.saved_path, sizeof(fake.saved_path), "%s", path);
     if (fake.save_status != RENZA_OK) {
         renza_set_err(err, errlen, "unavailable");
         return fake.save_status;
     }
-    FILE *fp = fopen(path, "wb");
-    CHECK(fp != NULL);
-    fwrite(&s->tokens.len, sizeof(int), 1, fp);
-    fwrite(s->tokens.v, sizeof(int), (size_t)s->tokens.len, fp);
-    fclose(fp);
-    return RENZA_OK;
+    return __real_renza_session_save(s, path, err, errlen);
 }
 
-int renza_session_load(renza_session *s, FILE *fp, uint64_t bytes, char *err, size_t errlen) {
+int __wrap_renza_session_load(renza_session *s, FILE *fp, uint64_t bytes, char *err, size_t errlen) {
     fake.load_bytes = bytes;
-    int n = 0;
-    if (fread(&n, sizeof(n), 1, fp) != 1 || bytes != sizeof(int) * (uint64_t)(n + 1)) {
-        renza_set_err(err, errlen, "not a saved session");
-        return RENZA_ERROR;
-    }
-    int ids[FAKE_CTX];
-    CHECK(n <= FAKE_CTX && fread(ids, sizeof(int), (size_t)n, fp) == (size_t)n);
-    renza_session_book_assign(s, ids, n, NULL, 0);
-    s->checkpoint_valid = true;
-    return RENZA_OK;
+    return __real_renza_session_load(s, fp, bytes, err, errlen);
 }
 
 static ds4_tokens tokens_of(int first, int n) {
@@ -342,7 +272,7 @@ static void test_payload(void) {
     ds4_session_payload_file staged = {0};
     CHECK(ds4_session_stage_payload(s, &staged, err, sizeof(err)) == 0);
     CHECK(staged.path && !strcmp(staged.path, fake.saved_path));
-    CHECK(staged.bytes == sizeof(int) * 6);
+    CHECK(staged.bytes > 0);
 
     static const char head[] = "head", trailer[] = "trailer";
     FILE *store = tmpfile();
@@ -377,11 +307,103 @@ static void test_payload(void) {
     ds4_engine_close(e);
 }
 
+static ds4_session_snapshot capture(ds4_session *s) {
+    char err[128];
+    ds4_session_snapshot snap = {0};
+    CHECK(ds4_session_save_snapshot(s, &snap, err, sizeof(err)) == 0);
+    CHECK(snap.ptr && snap.len > 0);
+    return snap;
+}
+
+static void test_snapshot_install_twice(void) {
+    ds4_engine *e = open_engine();
+    ds4_session *s = synced_session(e, FAKE_CTX, 3);
+    uint64_t rng = 1;
+    CHECK(ds4_session_sample(s, 0, 0, 0, 0, &rng) == 4);
+    ds4_session *source = synced_session(e, FAKE_CTX, 5);
+    ds4_session_snapshot snap = capture(source);
+    ds4_session_free(source);
+    char err[128];
+    CHECK(ds4_session_load_snapshot(s, &snap, err, sizeof(err)) == 0);
+    CHECK(history_is(s, 1, 5));
+    CHECK(ds4_session_sample(s, 0, 0, 0, 0, &rng) == 6);  /* not the held 4 */
+    ds4_session_invalidate(s);
+    CHECK(ds4_session_load_snapshot(s, &snap, err, sizeof(err)) == 0);
+    CHECK(ds4_session_checkpoint_valid(s) && history_is(s, 1, 5));
+    ds4_session_snapshot_free(&snap);
+    CHECK(!snap.ptr && !snap.len && !snap.cap);
+    ds4_session_free(s);
+    ds4_engine_close(e);
+}
+
+static void test_snapshot_update(void) {
+    ds4_engine *e = open_engine();
+    ds4_session *s = synced_session(e, FAKE_CTX, 4);
+    ds4_session_snapshot snap = capture(s);
+    char err[128];
+    CHECK(ds4_session_eval(s, 5, err, sizeof(err)) == 0);
+    CHECK(ds4_session_save_snapshot(s, &snap, err, sizeof(err)) == 0);
+    ds4_session_invalidate(s);
+    CHECK(ds4_session_load_snapshot(s, &snap, err, sizeof(err)) == 0);
+    CHECK(history_is(s, 1, 5));
+    ds4_session_snapshot_free(&snap);
+    ds4_session_free(s);
+    ds4_engine_close(e);
+}
+
+static void test_snapshot_payload(void) {
+    ds4_engine *e = open_engine();
+    ds4_session *s = synced_session(e, FAKE_CTX, 4);
+    ds4_session_snapshot snap = capture(s);
+    ds4_session_free(s);
+    char err[128];
+    ds4_session_payload_file staged = {0};
+    CHECK(ds4_session_snapshot_stage_payload(&snap, &staged, err, sizeof(err)) == 0);
+    ds4_session_snapshot_free(&snap);
+    FILE *store = tmpfile();
+    CHECK(ds4_session_write_staged_payload(&staged, store, err, sizeof(err)) == 0);
+    rewind(store);
+    const uint64_t bytes = staged.bytes;
+    ds4_session_payload_file_free(&staged);
+    s = synced_session(e, FAKE_CTX, 2);
+    CHECK(ds4_session_load_payload(s, store, bytes, err, sizeof(err)) == 0);
+    CHECK(history_is(s, 1, 4));
+    fclose(store);
+    ds4_session_free(s);
+    ds4_engine_close(e);
+}
+
+static void test_snapshot_unavailable(void) {
+    ds4_engine *e = open_engine();
+    ds4_session *s = synced_session(e, FAKE_CTX, 4);
+    char err[128];
+    ds4_session_snapshot none = {0};
+    ds4_session_payload_file staged = {(char *)"stale", 1};
+    CHECK(ds4_session_snapshot_stage_payload(&none, &staged, err, sizeof(err)) == 1);
+    CHECK(!staged.path && staged.bytes == 0);
+    ds4_session_snapshot snap = capture(s);
+    CHECK(ds4_session_eval(s, 5, err, sizeof(err)) == 0);
+    CHECK(setenv("RENZA_STUB_NO_SNAPSHOTS", "1", 1) == 0);
+    CHECK(ds4_session_save_snapshot(s, &snap, err, sizeof(err)) == 1);
+    CHECK(ds4_session_load_snapshot(s, &snap, err, sizeof(err)) == 1);
+    CHECK(history_is(s, 1, 5));
+    CHECK(unsetenv("RENZA_STUB_NO_SNAPSHOTS") == 0);
+    CHECK(ds4_session_load_snapshot(s, &snap, err, sizeof(err)) == 0);
+    CHECK(history_is(s, 1, 4));
+    ds4_session_snapshot_free(&snap);
+    ds4_session_free(s);
+    ds4_engine_close(e);
+}
+
 int main(void) {
     test_engine_options();
     test_windows();
     test_held_token_dropped();
     test_context_end();
+    test_snapshot_install_twice();
+    test_snapshot_update();
+    test_snapshot_payload();
+    test_snapshot_unavailable();
     const int before = failures;
     test_payload();
     printf("renza-shim tests: stage/write/load/free payload contract: %s\n",

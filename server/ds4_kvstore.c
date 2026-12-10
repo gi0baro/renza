@@ -650,7 +650,10 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
     return true;
 }
 
+static void kv_ram_close(ds4_kvstore *kc);
+
 void ds4_kvstore_close(ds4_kvstore *kc) {
+    kv_ram_close(kc);
     ds4_kvstore_clear(kc);
     free(kc->dir);
     memset(kc, 0, sizeof(*kc));
@@ -1218,6 +1221,407 @@ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
     return best;
 }
 
+/* RAM copies.  At a switch the server captures the leaving conversation into
+ * a RAM copy instead of writing its file; the writer thread writes that file
+ * later from the copy, with the layout and budget of a file stored directly.
+ * A copy is found by the same text-prefix rule as a file and wins over the
+ * file of the same key. */
+
+static void kv_ram_clear(ds4_kvstore_ram *c) {
+    ds4_session_snapshot_free(&c->snap);
+    free(c->text);
+    free(c->key);
+    free(c->reason);
+    free(c->trailer);
+    memset(c, 0, sizeof(*c));
+}
+
+static void kv_ram_close(ds4_kvstore *kc) {
+    for (int i = 0; i < kc->ram_count; i++) kv_ram_clear(&kc->ram[i]);
+    free(kc->ram);
+    kc->ram = NULL;
+    kc->ram_count = 0;
+}
+
+void ds4_kvstore_ram_open(ds4_kvstore *kc, int count, ds4_kvstore_ram_sync sync) {
+    kc->ram = kv_xmalloc((size_t)count * sizeof(kc->ram[0]));
+    memset(kc->ram, 0, (size_t)count * sizeof(kc->ram[0]));
+    kc->ram_count = count;
+    kc->ram_sync = sync;
+}
+
+static void kv_ram_wait(ds4_kvstore *kc, const ds4_kvstore_ram *c) {
+    if (c->write_seq == 0) return;
+    const double t0 = kv_now_sec();
+    while (c->write_seq != 0) kc->ram_sync.wait(kc->ram_sync.ud);
+    kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+            "%s: kv cache ram waited for file write tokens=%u key=%s wait=%.1f ms",
+            kv_log_name(kc), c->tokens, c->key, (kv_now_sec() - t0) * 1000.0);
+}
+
+void ds4_kvstore_ram_wait_writes(ds4_kvstore *kc) {
+    for (int i = 0; i < kc->ram_count; i++) kv_ram_wait(kc, &kc->ram[i]);
+}
+
+static ds4_kvstore_ram *kv_ram_find_id(ds4_kvstore *kc, uint64_t id) {
+    for (int i = 0; id != 0 && i < kc->ram_count; i++) {
+        if (kc->ram[i].id == id) return &kc->ram[i];
+    }
+    return NULL;
+}
+
+/* A copy is freed only after its pending write. */
+static void kv_ram_drop_copy(ds4_kvstore *kc, ds4_kvstore_ram *c, const char *reason) {
+    kv_ram_wait(kc, c);
+    kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+            "%s: kv cache ram dropped tokens=%u key=%s reason=%s",
+            kv_log_name(kc), c->tokens, c->key, reason);
+    kv_ram_clear(c);
+}
+
+void ds4_kvstore_ram_drop(ds4_kvstore *kc, uint64_t id, const char *reason) {
+    ds4_kvstore_ram *c = kv_ram_find_id(kc, id);
+    if (c) kv_ram_drop_copy(kc, c, reason);
+}
+
+/* The live session's own copy, then a copy of the same key (the store keeps
+ * one entry per key), a free entry, or the copy unused for longest. */
+static ds4_kvstore_ram *kv_ram_target(ds4_kvstore *kc, uint64_t link,
+                                      const char sha[41]) {
+    ds4_kvstore_ram *own = kv_ram_find_id(kc, link);
+    if (own) return own;
+    ds4_kvstore_ram *same = NULL, *unused = NULL, *oldest = NULL;
+    for (int i = 0; i < kc->ram_count; i++) {
+        ds4_kvstore_ram *c = &kc->ram[i];
+        if (c->id == 0) {
+            if (!unused) unused = c;
+            continue;
+        }
+        if (!strcmp(c->sha, sha)) same = c;
+        if (!oldest || c->used < oldest->used) oldest = c;
+    }
+    return same ? same : unused ? unused : oldest;
+}
+
+/* Captures the live session into a RAM copy and queues its file (none when a
+ * compatible file of the key is already published).  *link is the live
+ * session's own copy, 0 when it has none; it is set to the copy captured into.
+ * False when nothing was captured: the caller stores the file itself. */
+bool ds4_kvstore_ram_capture(ds4_kvstore *kc,
+                             ds4_engine *engine,
+                             ds4_session *session,
+                             const char *reason,
+                             const char *cache_text_override,
+                             uint8_t cache_text_ext,
+                             const char *cache_text_key,
+                             const ds4_kvstore_trailer_hooks *hooks,
+                             uint64_t *link) {
+    if (!kc->enabled || kc->ram_count == 0) return false;
+    const ds4_tokens *live = ds4_session_tokens(session);
+    if (!live || live->len < kc->opt.min_tokens) return false;
+    const int tokens = live->len;
+    const int quant_bits = ds4_engine_routed_quant_bits(engine);
+    if (!ds4_kvstore_quant_bits_supported(quant_bits)) return false;
+    const int model_id = ds4_engine_model_id(engine);
+    const int ctx_size = ds4_session_ctx(session);
+
+    size_t text_len = 0;
+    char *text = NULL;
+    const bool text_override = cache_text_override && cache_text_override[0];
+    if (text_override) {
+        text = kv_xstrdup(cache_text_override);
+        text_len = strlen(text);
+    } else {
+        text = ds4_kvstore_render_tokens_text(engine, live, &text_len);
+    }
+    if (text_len > UINT32_MAX) {
+        free(text);
+        return false;
+    }
+
+    /* The writer must not read the server's tool memory later. */
+    char *trailer = NULL;
+    size_t trailer_bytes = 0;
+    FILE *trailer_fp = open_memstream(&trailer, &trailer_bytes);
+    if (!trailer_fp) kv_die("out of memory");
+    uint64_t ignored = 0;
+    const bool trailer_ok = kv_trailer_write(hooks, trailer_fp, text, &ignored);
+    if (fclose(trailer_fp) != 0) kv_die("out of memory");
+    if (!trailer_ok) {
+        free(trailer);
+        free(text);
+        return false;
+    }
+
+    char sha[41];
+    ds4_kvstore_sha1_bytes_hex(text, text_len, sha);
+    char *path = ds4_kvstore_path_for_sha(kc, sha);
+    ds4_kvstore_ram *c = kv_ram_target(kc, *link, sha);
+    kv_ram_wait(kc, c);
+    if (c->id != 0 && c->id != *link && strcmp(c->sha, sha)) kv_ram_drop_copy(kc, c, "limit");
+    for (int i = 0; i < kc->ram_count; i++) {
+        ds4_kvstore_ram *other = &kc->ram[i];
+        if (other != c && other->id != 0 && !strcmp(other->sha, sha))
+            kv_ram_drop_copy(kc, other, "replaced");
+    }
+    const bool published = kv_cache_existing_compatible(kc, path, sha, text, text_len,
+                                                        model_id, quant_bits, ctx_size);
+
+    char err[160] = {0};
+    const double copy_t0 = kv_now_sec();
+    if (ds4_session_save_snapshot(session, &c->snap, err, sizeof(err)) != 0) {
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache ram capture failed tokens=%d reason=%s: %s",
+                kv_log_name(kc), tokens, reason, err[0] ? err : "unknown error");
+        if (c->snap.len == 0) kv_ram_clear(c);
+        *link = 0;
+        free(trailer);
+        free(path);
+        free(text);
+        return false;
+    }
+    const double copy_ms = (kv_now_sec() - copy_t0) * 1000.0;
+
+    free(c->text);
+    free(c->key);
+    free(c->reason);
+    free(c->trailer);
+    if (c->id == 0) c->id = ++kc->ram_ids;
+    memcpy(c->sha, sha, sizeof(c->sha));
+    c->text = text;
+    c->text_bytes = (uint32_t)text_len;
+    c->key = kv_xstrdup(text_override ?
+                        (cache_text_key ? cache_text_key : "visible-transcript") :
+                        "token-text");
+    c->reason = kv_xstrdup(reason);
+    c->reason_code = ds4_kvstore_reason_code(reason);
+    c->ext_flags = (uint8_t)((trailer_bytes > 0 && hooks ? hooks->ext_flag : 0) |
+                             (text_override ? cache_text_ext : 0));
+    c->model_id = (uint8_t)model_id;
+    c->quant_bits = (uint8_t)quant_bits;
+    c->tokens = (uint32_t)tokens;
+    c->ctx_size = (uint32_t)ctx_size;
+    c->trailer = trailer;
+    c->trailer_bytes = trailer_bytes;
+    c->used = ++kc->ram_clock;
+    if (published) kv_cache_rewrite_trailer(kc, path, text, hooks);
+    else c->write_seq = ++kc->ram_write_seq;
+    kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+            "%s: kv cache ram stored tokens=%d reason=%s key=%s size=%.2f MiB copy=%.1f ms",
+            kv_log_name(kc), tokens, reason, c->key,
+            (double)c->snap.len / (1024.0 * 1024.0), copy_ms);
+    *link = c->id;
+    free(path);
+    return true;
+}
+
+static ds4_kvstore_ram *kv_ram_find_text_prefix(ds4_kvstore *kc,
+                                                const char *prompt_text,
+                                                size_t prompt_bytes,
+                                                int model_id, int quant_bits,
+                                                int ctx_size) {
+    ds4_kvstore_ram *best = NULL;
+    for (int i = 0; i < kc->ram_count; i++) {
+        ds4_kvstore_ram *c = &kc->ram[i];
+        if (c->id == 0 || c->text_bytes > prompt_bytes) continue;
+        if ((int)c->tokens < kc->opt.min_tokens) continue;
+        if (c->model_id != (uint8_t)model_id) continue;
+        if ((uint32_t)ctx_size < c->ctx_size) continue;
+        if (kc->reject_different_quant && c->quant_bits != (uint8_t)quant_bits) continue;
+        if (best) {
+            if (c->text_bytes < best->text_bytes) continue;
+            if (c->text_bytes == best->text_bytes && c->tokens <= best->tokens) continue;
+        }
+        if (ds4_kvstore_byte_prefix_match(prompt_text, prompt_bytes, c->text, c->text_bytes))
+            best = c;
+    }
+    return best;
+}
+
+/* What a file hit gives the request, from the copy; its file is not waited
+ * for.  A failed install drops the copy only when it invalidated the session. */
+static int kv_ram_load(ds4_kvstore *kc,
+                       ds4_engine *engine,
+                       ds4_session *session,
+                       ds4_kvstore_ram *c,
+                       const char *prompt_text,
+                       ds4_tokens *effective_prompt,
+                       ds4_kvstore_load_result *result,
+                       const ds4_kvstore_trailer_hooks *hooks) {
+    const double load_t0 = kv_now_sec();
+    const bool was_valid = ds4_session_checkpoint_valid(session);
+    char err[160] = {0};
+    if (ds4_session_load_snapshot(session, &c->snap, err, sizeof(err)) != 0) {
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache ram install failed tokens=%u key=%s: %s load=%.1f ms",
+                kv_log_name(kc), c->tokens, c->key, err[0] ? err : "unknown error",
+                (kv_now_sec() - load_t0) * 1000.0);
+        if (was_valid && !ds4_session_checkpoint_valid(session))
+            kv_ram_drop_copy(kc, c, "install-failed");
+        return 0;
+    }
+    const ds4_tokens *loaded_tokens = ds4_session_tokens(session);
+    if (!loaded_tokens || loaded_tokens->len != (int)c->tokens) {
+        ds4_session_invalidate(session);
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache ram discarded corrupt copy tokens=%u restored=%d",
+                kv_log_name(kc), c->tokens, loaded_tokens ? loaded_tokens->len : -1);
+        kv_ram_drop_copy(kc, c, "corrupt");
+        return 0;
+    }
+    const int loaded = (int)c->tokens;
+    if (effective_prompt) {
+        ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
+            engine, loaded_tokens, prompt_text + c->text_bytes, effective_prompt);
+    }
+    if (hooks && hooks->load && (c->ext_flags & hooks->ext_flag)) {
+        FILE *fp = fmemopen(c->trailer, c->trailer_bytes, "rb");
+        if (!fp) kv_die("out of memory");
+        hooks->load(hooks->ud, fp, hooks->load_wanted);
+        fclose(fp);
+    }
+    kc->continued_last_store_tokens = loaded;
+    c->used = ++kc->ram_clock;
+    char *path = ds4_kvstore_path_for_sha(kc, c->sha);
+    /* Count the hit on the published file, as a file hit does. */
+    ds4_kvstore_entry e = {0};
+    if (c->write_seq == 0 && ds4_kvstore_read_entry_file(path, c->sha, &e)) {
+        ds4_kvstore_touch_file(path, e.hits + 1);
+        ds4_kvstore_entry_free(&e);
+    }
+    const double load_ms = (kv_now_sec() - load_t0) * 1000.0;
+    kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+            "%s: kv cache ram hit text tokens=%d text=%u key=%s load=%.1f ms",
+            kv_log_name(kc), loaded, c->text_bytes, c->key, load_ms);
+    if (result) {
+        result->tokens = loaded;
+        result->text_bytes = c->text_bytes;
+        result->quant_bits = c->quant_bits;
+        result->ext_flags = c->ext_flags;
+        result->load_ms = load_ms;
+        result->path = path;
+        result->ram_id = c->id;
+    } else {
+        free(path);
+    }
+    return loaded;
+}
+
+static bool kv_ram_write_file(const ds4_kvstore_ram *c,
+                              const ds4_session_payload_file *staged,
+                              const char *tmp, char *err, size_t err_len,
+                              int *saved_errno) {
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) {
+        *saved_errno = errno;
+        return false;
+    }
+    const uint64_t now = (uint64_t)time(NULL);
+    uint8_t h[DS4_KVSTORE_FIXED_HEADER];
+    ds4_kvstore_fill_header(h, c->model_id, c->quant_bits, c->reason_code, c->ext_flags,
+                            c->tokens, 0, c->ctx_size, now, now, staged->bytes);
+    uint8_t tb[4];
+    ds4_kvstore_le_put32(tb, c->text_bytes);
+    errno = 0;
+    bool ok = fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
+              fwrite(tb, 1, sizeof(tb), fp) == sizeof(tb) &&
+              fwrite(c->text, 1, c->text_bytes, fp) == c->text_bytes &&
+              ds4_session_write_staged_payload(staged, fp, err, err_len) == 0 &&
+              fwrite(c->trailer, 1, c->trailer_bytes, fp) == c->trailer_bytes &&
+              fflush(fp) == 0;
+    *saved_errno = errno;
+    if (fclose(fp) != 0) {
+        if (!*saved_errno) *saved_errno = errno;
+        ok = false;
+    }
+    return ok;
+}
+
+/* Writes the file of the oldest queued copy, as a direct store publishes a
+ * staged payload.  Called and returns with the sync lock held, which it holds
+ * only for the budget pass and the rename.  False when nothing is queued. */
+bool ds4_kvstore_ram_write_next(ds4_kvstore *kc) {
+    ds4_kvstore_ram *c = NULL;
+    for (int i = 0; i < kc->ram_count; i++) {
+        ds4_kvstore_ram *q = &kc->ram[i];
+        if (q->write_seq != 0 && (!c || q->write_seq < c->write_seq)) c = q;
+    }
+    if (!c) return false;
+    const ds4_kvstore_ram_sync *sync = &kc->ram_sync;
+    char err[160] = {0};
+
+    sync->unlock(sync->ud);
+    ds4_session_payload_file staged = {0};
+    bool ok = ds4_session_snapshot_stage_payload(&c->snap, &staged, err, sizeof(err)) == 0;
+    if (!ok) {
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache skipped tokens=%u reason=%s because KV payload staging failed: %s source=ram",
+                kv_log_name(kc), c->tokens, c->reason, err[0] ? err : "unknown error");
+    }
+    const uint64_t payload_bytes = staged.bytes;
+
+    sync->lock(sync->ud);
+    uint64_t file_bytes = 0, required_bytes = 0;
+    if (ok && !ds4_kvstore_file_size_fits(kc, c->text_bytes, payload_bytes, c->trailer_bytes,
+                                          &file_bytes, &required_bytes)) {
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache skipped tokens=%u reason=%s because estimated file size %.2f MiB (%.2f MiB with safety) exceeds budget %.2f MiB source=ram",
+                kv_log_name(kc), c->tokens, c->reason,
+                (double)file_bytes / (1024.0 * 1024.0),
+                (double)required_bytes / (1024.0 * 1024.0),
+                (double)kc->budget_bytes / (1024.0 * 1024.0));
+        ok = false;
+    }
+    if (ok) {
+        ds4_kvstore_eviction_context incoming = {
+            .text = c->text,
+            .text_len = c->text_bytes,
+            .model_id = c->model_id,
+            .quant_bits = c->quant_bits,
+            .ctx_size = c->ctx_size,
+            .reject_different_quant = kc->reject_different_quant,
+        };
+        ds4_kvstore_evict(kc, NULL, file_bytes, &incoming);
+    }
+    sync->unlock(sync->ud);
+
+    char *path = ds4_kvstore_path_for_sha(kc, c->sha);
+    kv_buf tmpb = {0};
+    kv_buf_printf(&tmpb, "%s.tmp.%ld", path, (long)getpid());
+    char *tmp = kv_buf_take(&tmpb);
+    const double save_t0 = kv_now_sec();
+    const bool write = ok;
+    int saved_errno = 0;
+    if (write) ok = kv_ram_write_file(c, &staged, tmp, err, sizeof(err), &saved_errno);
+    ds4_session_payload_file_free(&staged);
+
+    sync->lock(sync->ud);
+    if (ok && rename(tmp, path) != 0) {
+        saved_errno = errno;
+        ok = false;
+    }
+    const double save_ms = (kv_now_sec() - save_t0) * 1000.0;
+    if (ok) {
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache stored tokens=%u trimmed=0 reason=%s key=%s size=%.2f MiB save=%.1f ms source=ram",
+                kv_log_name(kc), c->tokens, c->reason, c->key,
+                (double)(DS4_KVSTORE_FIXED_HEADER + 4ull + c->text_bytes + payload_bytes +
+                         c->trailer_bytes) / (1024.0 * 1024.0),
+                save_ms);
+    } else if (write) {
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache store failed (%s): %s save=%.1f ms source=ram",
+                kv_log_name(kc), c->reason,
+                saved_errno ? strerror(saved_errno) : (err[0] ? err : "unknown error"),
+                save_ms);
+        unlink(tmp);
+    }
+    free(tmp);
+    free(path);
+    c->write_seq = 0;
+    return true;
+}
+
 int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                               ds4_engine *engine,
                               ds4_session *session,
@@ -1235,6 +1639,16 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
     const size_t prompt_bytes = strlen(prompt_text);
     int idx = ds4_kvstore_find_text_prefix(kc, prompt_text, model_id, quant_bits,
                                            ds4_session_ctx(session));
+    ds4_kvstore_ram *ram = kv_ram_find_text_prefix(kc, prompt_text, prompt_bytes,
+                                                   model_id, quant_bits,
+                                                   ds4_session_ctx(session));
+    if (ram && (idx < 0 || ram->text_bytes >= kc->entry[idx].text_bytes)) {
+        const int loaded = kv_ram_load(kc, engine, session, ram, prompt_text,
+                                       effective_prompt, result, hooks);
+        if (loaded > 0) return loaded;
+        idx = ds4_kvstore_find_text_prefix(kc, prompt_text, model_id, quant_bits,
+                                           ds4_session_ctx(session));
+    }
     if (idx < 0) return 0;
 
     ds4_kvstore_entry e = kc->entry[idx];

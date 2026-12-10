@@ -26,6 +26,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -10161,6 +10162,9 @@ struct server_slot {
     live_tool_state anthropic_live;
     visible_live_state thinking_live;
     int continued_last_store_tokens;
+    /* The KV store's RAM copy this session was last captured into or installed
+     * from, while every request since continued it; 0 when none. */
+    uint64_t kv_ram_copy;
     /* Wall time of the last completed job on this slot, stamped by the slot
      * worker; drives the staleness tiers in job_slot_score(). */
     time_t last_used;
@@ -10303,6 +10307,13 @@ struct server {
     const char *api_key;
     pthread_mutex_t tool_mu;
     pthread_mutex_t kv_mu;
+    /* With kv_mu: a RAM copy's file queued, or a write ended. */
+    pthread_cond_t kv_writer_cv;
+    pthread_t kv_writer;
+    bool kv_writer_started;
+    bool kv_writer_stopping;
+    /* The process's CPUs before the engine pinned the main thread. */
+    cpu_set_t start_cpus;
     pthread_mutex_t inference_mu;
     pthread_mutex_t model_mu;
     pthread_cond_t model_cv;
@@ -11423,6 +11434,7 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
         return false;
     }
     pthread_mutex_lock(&s->kv_mu);
+    ds4_kvstore_ram_wait_writes(&s->kv);
     bool ok = ds4_kvstore_store_live_prefix_text(&s->kv, s->engine,
                                                   slot->session,
                                                   tokens, store_len, reason,
@@ -11440,6 +11452,142 @@ static bool kv_cache_store_live_prefix(server *s, server_slot *slot,
                                        int store_len, const char *reason) {
     return kv_cache_store_live_prefix_text(s, slot, tokens, store_len, reason,
                                            NULL, 0, NULL);
+}
+
+/* The live session into a RAM copy, its file left to the writer thread.  False
+ * when nothing was captured. */
+static bool kv_cache_ram_capture(server *s, server_slot *slot, const char *reason,
+                                 const char *cache_text_override,
+                                 uint8_t cache_text_ext,
+                                 const char *cache_text_key) {
+    ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
+    pthread_mutex_lock(&s->inference_mu);
+    if (ds4_session_has_vision_state(slot->session)) {
+        pthread_mutex_unlock(&s->inference_mu);
+        return false;
+    }
+    pthread_mutex_lock(&s->kv_mu);
+    bool ok = ds4_kvstore_ram_capture(&s->kv, s->engine, slot->session, reason,
+                                      cache_text_override, cache_text_ext,
+                                      cache_text_key, &hooks, &slot->kv_ram_copy);
+    if (ok) pthread_cond_broadcast(&s->kv_writer_cv);
+    pthread_mutex_unlock(&s->kv_mu);
+    pthread_mutex_unlock(&s->inference_mu);
+    return ok;
+}
+
+static void kv_cache_ram_lock(void *ud) {
+    pthread_mutex_lock(&((server *)ud)->kv_mu);
+}
+
+static void kv_cache_ram_unlock(void *ud) {
+    pthread_mutex_unlock(&((server *)ud)->kv_mu);
+}
+
+static void kv_cache_ram_wait(void *ud) {
+    server *s = ud;
+    pthread_cond_wait(&s->kv_writer_cv, &s->kv_mu);
+}
+
+/* Never takes inference_mu: it writes from RAM copies only. */
+static void *kv_cache_writer_main(void *arg) {
+    server *s = arg;
+    pthread_mutex_lock(&s->kv_mu);
+    for (;;) {
+        if (ds4_kvstore_ram_write_next(&s->kv)) {
+            pthread_cond_broadcast(&s->kv_writer_cv);
+        } else if (s->kv_writer_stopping) {
+            break;
+        } else {
+            pthread_cond_wait(&s->kv_writer_cv, &s->kv_mu);
+        }
+    }
+    pthread_mutex_unlock(&s->kv_mu);
+    return NULL;
+}
+
+/* The CPUs for the file writer.  The engine pinned its pool workers one per
+ * CPU and this thread to its host CPU, which the request worker inherits to
+ * run every step there: the writer gets the cores none of them is on, failing
+ * that every CPU but this thread's.  False: it stays where it is created. */
+static bool kv_cache_writer_cpus(const server *s, cpu_set_t *cpus) {
+    int core_of[CPU_SETSIZE];
+    bool core_taken[CPU_SETSIZE] = {false};
+    for (int i = 0; i < CPU_SETSIZE; i++) core_of[i] = -1;
+    FILE *info = fopen("/proc/cpuinfo", "r");
+    if (info) {
+        char line[256];
+        int cpu = -1, core;
+        while (fgets(line, sizeof(line), info)) {
+            if (sscanf(line, "processor : %d", &cpu) == 1) continue;
+            if (sscanf(line, "core id : %d", &core) == 1 &&
+                cpu >= 0 && cpu < CPU_SETSIZE && core >= 0 && core < CPU_SETSIZE)
+                core_of[cpu] = core;
+        }
+        fclose(info);
+    }
+    DIR *tasks = opendir("/proc/self/task");
+    struct dirent *task;
+    while (tasks && (task = readdir(tasks))) {
+        cpu_set_t pinned;
+        if (sched_getaffinity(atoi(task->d_name), sizeof(pinned), &pinned) != 0 ||
+            CPU_COUNT(&pinned) != 1) continue;
+        for (int i = 0; i < CPU_SETSIZE; i++) {
+            if (CPU_ISSET(i, &pinned) && core_of[i] >= 0) core_taken[core_of[i]] = true;
+        }
+    }
+    if (tasks) closedir(tasks);
+    CPU_ZERO(cpus);
+    for (int i = 0; i < CPU_SETSIZE; i++) {
+        if (CPU_ISSET(i, &s->start_cpus) && core_of[i] >= 0 && !core_taken[core_of[i]])
+            CPU_SET(i, cpus);
+    }
+    if (CPU_COUNT(cpus) > 0) return true;
+    cpu_set_t now;
+    if (sched_getaffinity(0, sizeof(now), &now) != 0) return false;
+    CPU_XOR(cpus, &s->start_cpus, &now);
+    CPU_AND(cpus, cpus, &s->start_cpus);
+    return CPU_COUNT(cpus) > 0;
+}
+
+static bool kv_cache_ram_start(server *s, int sessions) {
+    if (!s->kv.enabled || sessions <= 0) return true;
+    if (s->batched_mode) {
+        /* A copy belongs to the one live session; several are not handled. */
+        server_log(DS4_LOG_DEFAULT,
+                   "ds4-server: --kv-ram-sessions cannot be used with --batched-session");
+        return false;
+    }
+    ds4_kvstore_ram_open(&s->kv, sessions, (ds4_kvstore_ram_sync){
+        .ud = s,
+        .lock = kv_cache_ram_lock,
+        .unlock = kv_cache_ram_unlock,
+        .wait = kv_cache_ram_wait,
+    });
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    cpu_set_t cpus;
+    if (kv_cache_writer_cpus(s, &cpus)) pthread_attr_setaffinity_np(&attr, sizeof(cpus), &cpus);
+    const int rc = pthread_create(&s->kv_writer, &attr, kv_cache_writer_main, s);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        server_log(DS4_LOG_DEFAULT, "ds4-server: failed to start the KV file writer");
+        return false;
+    }
+    s->kv_writer_started = true;
+    server_log(DS4_LOG_KVCACHE, "ds4-server: KV RAM sessions %d", sessions);
+    return true;
+}
+
+/* The writer finishes its queue first. */
+static void kv_cache_ram_stop(server *s) {
+    if (!s->kv_writer_started) return;
+    pthread_mutex_lock(&s->kv_mu);
+    s->kv_writer_stopping = true;
+    pthread_cond_broadcast(&s->kv_writer_cv);
+    pthread_mutex_unlock(&s->kv_mu);
+    pthread_join(s->kv_writer, NULL);
+    s->kv_writer_started = false;
 }
 
 static void kv_cache_store_current(server *s, server_slot *slot,
@@ -11477,6 +11625,12 @@ static void kv_cache_store_current(server *s, server_slot *slot,
      * key that payload by the visible protocol transcript, not by rendering the
      * hidden sampled tokens.  On load, DS4 restores the hidden KV payload and
      * tokenizes only the visible suffix that follows this key. */
+    if (s->kv.ram_count > 0 && !strcmp(reason, "evict") &&
+        kv_cache_ram_capture(s, slot, reason, visible_text, visible_ext, visible_key))
+    {
+        free(visible_text);
+        return;
+    }
     if (visible_text) {
         kv_cache_store_live_prefix_text(s, slot, tokens, tokens->len, reason,
                                         visible_text, visible_ext, visible_key);
@@ -11533,6 +11687,10 @@ static void kv_cache_discard_failed_disk_entry(server *s, server_slot *slot,
                                                 const char *path) {
     if (!s || !slot || !path) return;
     pthread_mutex_lock(&s->kv_mu);
+    /* A RAM hit: the copy goes too, after its write so that the unlink
+     * below removes its file. */
+    ds4_kvstore_ram_drop(&s->kv, slot->kv_ram_copy, "prefill-failed");
+    slot->kv_ram_copy = 0;
     if (unlink(path) == 0) {
         server_log(DS4_LOG_KVCACHE,
                    "ds4-server: kv cache discarded reason=prefill-failed file=%s",
@@ -11591,6 +11749,7 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
     int loaded = ds4_kvstore_try_load_text(&s->kv, s->engine, slot->session,
                                            prompt_text, effective_prompt, &lr,
                                            &hooks, responses_protocol);
+    slot->kv_ram_copy = lr.ram_id;
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
     if (loaded > 0) {
@@ -13777,6 +13936,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
          * would silently discard the newer conversation state. */
         kv_cache_store_current(s, slot, "evict");
     }
+    if (cached == 0) slot->kv_ram_copy = 0;
     if (!multimodal && cached == 0) {
         disk_cached = kv_cache_try_load(s, slot, &j->req, &effective_prompt,
                                         &disk_cache_path,
@@ -15706,6 +15866,7 @@ typedef struct {
     uint64_t kv_disk_space_mb;
     kv_cache_options kv_cache;
     bool kv_cache_reject_different_quant;
+    int kv_ram_sessions;
     bool disable_exact_dsml_tool_replay;
     int tool_memory_max_ids;
     bool enable_cors;
@@ -15788,6 +15949,7 @@ static void server_close_resources(server *s) {
         fclose(s->trace);
         s->trace = NULL;
     }
+    kv_cache_ram_stop(s);
     kv_cache_close(&s->kv);
     tool_memory_free(&s->tool_mem);
     server_image_cache_clear(&s->image_cache);
@@ -15803,6 +15965,7 @@ static void server_close_resources(server *s) {
     free(s->slots);
     pthread_mutex_destroy(&s->tool_mu);
     pthread_mutex_destroy(&s->kv_mu);
+    pthread_cond_destroy(&s->kv_writer_cv);
     pthread_mutex_destroy(&s->inference_mu);
     pthread_mutex_destroy(&s->model_mu);
     pthread_mutex_destroy(&s->trace_mu);
@@ -15986,6 +16149,8 @@ static server_config parse_options(int argc, char **argv) {
             c.kv_cache.boundary_align_tokens = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--kv-cache-reject-different-quant")) {
             c.kv_cache_reject_different_quant = true;
+        } else if (!strcmp(arg, "--kv-ram-sessions")) {
+            c.kv_ram_sessions = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--disable-exact-dsml-tool-replay")) {
             c.disable_exact_dsml_tool_replay = true;
         } else if (!strcmp(arg, "--tool-memory-max-ids")) {
@@ -16153,6 +16318,8 @@ int main(int argc, char **argv) {
     cfg.engine.placement_session_count_hint =
         cfg.batched_sessions > 0 ? cfg.batched_sessions : 1;
     cfg.engine.share_session_prefill_workspace = cfg.batched_sessions > 0;
+    cpu_set_t start_cpus;
+    if (sched_getaffinity(0, sizeof(start_cpus), &start_cpus) != 0) CPU_ZERO(&start_cpus);
     ds4_engine *engine = NULL;
     if (cfg.gpu_vram_arg || cfg.gpu_devices_arg) {
         ds4_gpu_config gpu_cfg = {0};
@@ -16230,6 +16397,7 @@ int main(int argc, char **argv) {
 
     server s = {0};
     s.engine = engine;
+    s.start_cpus = start_cpus;
     s.tp_leader = tp_leader;
     s.ctx_size = cfg.ctx_size;
     s.slot_count = slot_count;
@@ -16255,6 +16423,7 @@ int main(int argc, char **argv) {
     pthread_cond_init(&s.clients_cv, NULL);
     pthread_mutex_init(&s.tool_mu, NULL);
     pthread_mutex_init(&s.kv_mu, NULL);
+    pthread_cond_init(&s.kv_writer_cv, NULL);
     pthread_mutexattr_t inference_attr;
     pthread_mutexattr_init(&inference_attr);
     pthread_mutexattr_settype(&inference_attr, PTHREAD_MUTEX_RECURSIVE);
@@ -16280,6 +16449,10 @@ int main(int argc, char **argv) {
     if (cfg.kv_disk_dir) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
+    }
+    if (!kv_cache_ram_start(&s, cfg.kv_ram_sessions)) {
+        server_close_resources(&s);
+        return 1;
     }
     if (s.disable_exact_dsml_tool_replay) {
         server_log(DS4_LOG_DEFAULT,
@@ -16412,6 +16585,7 @@ int main(int argc, char **argv) {
     pthread_mutex_lock(&s.mu);
     while (s.clients > 0) pthread_cond_wait(&s.clients_cv, &s.mu);
     pthread_mutex_unlock(&s.mu);
+    kv_cache_ram_stop(&s);
 
     for (int i = 0; s.kv.enabled && i < s.slot_count; i++) {
         server_slot *slot = &s.slots[i];
@@ -23902,9 +24076,194 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_eviction_keeps_aligned_continued_frontiers();
 }
 
+/* The KV store's RAM copies through the server, on the stub engine opened
+ * from the native GGUF. */
+static const char KV_RAM_TEST_CONVERSATION[] =
+    "<|im_start|>user\nWhat is the capital of France?<|im_end|>\n"
+    "<|im_start|>assistant\nParis.<|im_end|>\n";
+static const char KV_RAM_TEST_NEXT[] =
+    "<|im_start|>user\nAnd of Italy?<|im_end|>\n<|im_start|>assistant\n";
+enum { KV_RAM_TEST_MIN_TOKENS = 4, KV_RAM_TEST_BUDGET_MB = 64, KV_RAM_TEST_SESSIONS = 3 };
+
+static void kv_ram_test_open(server *s, server_slot *slot, ds4_engine *e,
+                             char *dir, int sessions) {
+    memset(s, 0, sizeof(*s));
+    memset(slot, 0, sizeof(*slot));
+    s->engine = e;
+    pthread_mutex_init(&s->tool_mu, NULL);
+    pthread_mutex_init(&s->kv_mu, NULL);
+    pthread_cond_init(&s->kv_writer_cv, NULL);
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&s->inference_mu, &attr);
+    pthread_mutexattr_destroy(&attr);
+    kv_cache_options opt = kv_cache_default_options();
+    opt.min_tokens = KV_RAM_TEST_MIN_TOKENS;
+    TEST_ASSERT(mkdtemp(dir) != NULL);
+    TEST_ASSERT(kv_cache_open(&s->kv, dir, KV_RAM_TEST_BUDGET_MB, false, opt));
+    TEST_ASSERT(kv_cache_ram_start(s, sessions));
+    ds4_tokens tokens = {0};
+    ds4_tokenize_rendered_chat(e, KV_RAM_TEST_CONVERSATION, &tokens);
+    slot->srv = s;
+    slot->session = ds4_session_new_test_checkpoint(tokens.v, tokens.len);
+    ds4_tokens_free(&tokens);
+}
+
+static void kv_ram_test_close(server *s, server_slot *slot, const char *dir) {
+    kv_cache_ram_stop(s);
+    kv_cache_close(&s->kv);
+    ds4_session_free_test_checkpoint(slot->session);
+    tool_memory_free(&s->tool_mem);
+    pthread_mutex_destroy(&s->inference_mu);
+    pthread_cond_destroy(&s->kv_writer_cv);
+    pthread_mutex_destroy(&s->kv_mu);
+    pthread_mutex_destroy(&s->tool_mu);
+    DIR *d = opendir(dir);
+    for (struct dirent *de; d && (de = readdir(d)) != NULL;) {
+        if (de->d_name[0] == '.') continue;
+        char *path = path_join(dir, de->d_name);
+        unlink(path);
+        free(path);
+    }
+    if (d) closedir(d);
+    rmdir(dir);
+}
+
+/* The token count of the published file of the test conversation, or 0. */
+static uint32_t kv_ram_test_file_tokens(server *s) {
+    char sha[41];
+    sha1_bytes_hex(KV_RAM_TEST_CONVERSATION, strlen(KV_RAM_TEST_CONVERSATION), sha);
+    char *path = ds4_kvstore_path_for_sha(&s->kv, sha);
+    kv_entry e = {0};
+    const uint32_t tokens = ds4_kvstore_read_entry_file(path, sha, &e) ? e.tokens : 0;
+    ds4_kvstore_entry_free(&e);
+    free(path);
+    return tokens;
+}
+
+/* Runs fn(s, slot) with stderr, where the server logs, read back. */
+static char *kv_ram_test_logged(void (*fn)(server *, server_slot *),
+                                server *s, server_slot *slot) {
+    char path[] = "/tmp/ds4-kv-ram-log.XXXXXX";
+    const int fd = mkstemp(path);
+    TEST_ASSERT(fd >= 0);
+    fflush(stderr);
+    const int saved = dup(STDERR_FILENO);
+    dup2(fd, STDERR_FILENO);
+    fn(s, slot);
+    fflush(stderr);
+    dup2(saved, STDERR_FILENO);
+    close(saved);
+    const off_t size = lseek(fd, 0, SEEK_END);
+    char *text = xmalloc((size_t)size + 1);
+    TEST_ASSERT(pread(fd, text, (size_t)size, 0) == size);
+    text[size] = '\0';
+    close(fd);
+    unlink(path);
+    fputs(text, stderr);
+    return text;
+}
+
+static void kv_ram_test_evict(server *s, server_slot *slot) {
+    kv_cache_store_current(s, slot, "evict");
+}
+
+static void test_kv_ram_shutdown_waits_for_writer(ds4_engine *e) {
+    char dir[] = "/tmp/ds4-kv-ram-test.XXXXXX";
+    server s;
+    server_slot slot;
+    kv_ram_test_open(&s, &slot, e, dir, KV_RAM_TEST_SESSIONS);
+    kv_cache_store_current(&s, &slot, "evict");
+    TEST_ASSERT(slot.kv_ram_copy != 0);
+    kv_cache_ram_stop(&s);
+    TEST_ASSERT(!s.kv_writer_started);
+    TEST_ASSERT(kv_ram_test_file_tokens(&s) == (uint32_t)ds4_session_tokens(slot.session)->len);
+    kv_ram_test_close(&s, &slot, dir);
+}
+
+static void test_kv_ram_unavailable_takes_blocking_save(ds4_engine *e) {
+    char dir[] = "/tmp/ds4-kv-ram-test.XXXXXX";
+    server s;
+    server_slot slot;
+    kv_ram_test_open(&s, &slot, e, dir, KV_RAM_TEST_SESSIONS);
+    setenv("RENZA_STUB_NO_SNAPSHOTS", "1", 1);
+    char *log = kv_ram_test_logged(kv_ram_test_evict, &s, &slot);
+    unsetenv("RENZA_STUB_NO_SNAPSHOTS");
+    TEST_ASSERT(slot.kv_ram_copy == 0);
+    TEST_ASSERT(kv_ram_test_file_tokens(&s) == (uint32_t)ds4_session_tokens(slot.session)->len);
+    TEST_ASSERT(strstr(log, "kv cache ram capture failed") != NULL);
+    TEST_ASSERT(strstr(log, "session snapshots disabled on the stub") != NULL);
+    TEST_ASSERT(strstr(log, "kv cache stored tokens=") != NULL);
+    TEST_ASSERT(strstr(log, "source=ram") == NULL);
+    free(log);
+    kv_ram_test_close(&s, &slot, dir);
+}
+
+static void test_kv_ram_off_starts_no_writer(ds4_engine *e) {
+    char dir[] = "/tmp/ds4-kv-ram-test.XXXXXX";
+    server s;
+    server_slot slot;
+    kv_ram_test_open(&s, &slot, e, dir, 0);
+    TEST_ASSERT(!s.kv_writer_started && s.kv.ram_count == 0);
+    char *log = kv_ram_test_logged(kv_ram_test_evict, &s, &slot);
+    TEST_ASSERT(kv_ram_test_file_tokens(&s) == (uint32_t)ds4_session_tokens(slot.session)->len);
+    TEST_ASSERT(strstr(log, "kv cache ram") == NULL);
+    free(log);
+    kv_ram_test_close(&s, &slot, dir);
+}
+
+/* A RAM hit links the session to the copy; a failed prompt read after it
+ * discards the copy and, once written, its file, as after a file hit. */
+static void test_kv_ram_failed_prefill_discards_copy(ds4_engine *e) {
+    char dir[] = "/tmp/ds4-kv-ram-test.XXXXXX";
+    server s;
+    server_slot slot;
+    kv_ram_test_open(&s, &slot, e, dir, KV_RAM_TEST_SESSIONS);
+    const int tokens = ds4_session_tokens(slot.session)->len;
+    kv_cache_store_current(&s, &slot, "evict");
+    const uint64_t copy = slot.kv_ram_copy;
+    slot.kv_ram_copy = 0;
+
+    char prompt[sizeof(KV_RAM_TEST_CONVERSATION) + sizeof(KV_RAM_TEST_NEXT)];
+    snprintf(prompt, sizeof(prompt), "%s%s", KV_RAM_TEST_CONVERSATION, KV_RAM_TEST_NEXT);
+    ds4_tokens effective = {0};
+    char *path = NULL;
+    TEST_ASSERT(kv_cache_try_load_text(&s, &slot, prompt, &effective, &path, NULL, false) == tokens);
+    TEST_ASSERT(copy != 0 && slot.kv_ram_copy == copy && path != NULL);
+    TEST_ASSERT(effective.len > tokens);
+
+    kv_cache_discard_failed_disk_entry(&s, &slot, path);
+    TEST_ASSERT(slot.kv_ram_copy == 0 && kv_ram_test_file_tokens(&s) == 0);
+    char *missed = NULL;
+    TEST_ASSERT(kv_cache_try_load_text(&s, &slot, prompt, &effective, &missed, NULL, false) == 0);
+    TEST_ASSERT(missed == NULL);
+    free(path);
+    ds4_tokens_free(&effective);
+    kv_ram_test_close(&s, &slot, dir);
+}
+
+static void kv_ram_tests_run(const char *gguf) {
+    if (access(gguf, R_OK) != 0) {
+        printf("ds4-server tests: SKIP: KV RAM tests, no native GGUF at '%s'\n", gguf);
+        return;
+    }
+    ds4_engine_options opt = {0};
+    opt.model_path = gguf;
+    ds4_engine *e = NULL;
+    TEST_ASSERT(ds4_engine_open(&e, &opt) == 0);
+    if (!e) return;
+    test_kv_ram_shutdown_waits_for_writer(e);
+    test_kv_ram_unavailable_takes_blocking_save(e);
+    test_kv_ram_off_starts_no_writer(e);
+    test_kv_ram_failed_prefill_discards_copy(e);
+    ds4_engine_close(e);
+}
+
 #ifndef DS4_SERVER_TEST_NO_MAIN
-int main(void) {
+int main(int argc, char **argv) {
     ds4_server_unit_tests_run();
+    kv_ram_tests_run(argc > 1 ? argv[1] : "");
     if (test_failures) {
         fprintf(stderr, "ds4-server tests: %d failure(s)\n", test_failures);
         return 1;

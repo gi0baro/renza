@@ -64,6 +64,40 @@ typedef struct {
     int boundary_align_tokens;
 } ds4_kvstore_options;
 
+/* A conversation kept in RAM: the engine's copy of the live session and
+ * everything its file needs, taken when it was captured.  id is 0 for an
+ * unused entry.  write_seq is nonzero while its file is queued or being
+ * written: the writer reads the entry without the store's lock then, and
+ * nobody else changes or frees it (a hit still stamps used, which the writer
+ * does not read). */
+typedef struct {
+    uint64_t id;
+    ds4_session_snapshot snap;
+    char sha[41];
+    char *text;
+    uint32_t text_bytes;
+    char *key;
+    char *reason;
+    uint8_t reason_code;
+    uint8_t ext_flags;
+    uint8_t model_id;
+    uint8_t quant_bits;
+    uint32_t tokens;
+    uint32_t ctx_size;
+    char *trailer;
+    size_t trailer_bytes;
+    uint64_t used;
+    uint64_t write_seq;
+} ds4_kvstore_ram;
+
+/* The caller's lock over the store; wait releases it until a write ends. */
+typedef struct {
+    void *ud;
+    void (*lock)(void *ud);
+    void (*unlock)(void *ud);
+    void (*wait)(void *ud);
+} ds4_kvstore_ram_sync;
+
 typedef struct {
     bool enabled;
     char *dir;
@@ -77,6 +111,12 @@ typedef struct {
     const char *log_name;
     void *log_ud;
     void (*log)(void *ud, ds4_kvstore_log_type type, const char *msg);
+    ds4_kvstore_ram *ram;
+    int ram_count;
+    uint64_t ram_ids;
+    uint64_t ram_clock;
+    uint64_t ram_write_seq;
+    ds4_kvstore_ram_sync ram_sync;
 } ds4_kvstore;
 
 typedef struct {
@@ -104,6 +144,7 @@ typedef struct {
     uint8_t ext_flags;
     double load_ms;
     char *path;
+    uint64_t ram_id;
 } ds4_kvstore_load_result;
 
 ds4_kvstore_options ds4_kvstore_default_options(void);
@@ -195,6 +236,23 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                               const ds4_kvstore_trailer_hooks *hooks,
                               bool responses_protocol);
 void ds4_kvstore_load_result_free(ds4_kvstore_load_result *result);
+
+/* RAM copies (count > 0): the switch keeps the leaving conversation in RAM
+ * and writes its file later, on the caller's writer thread.  Every call but
+ * ds4_kvstore_ram_open is made with the sync lock held. */
+void ds4_kvstore_ram_open(ds4_kvstore *kc, int count, ds4_kvstore_ram_sync sync);
+bool ds4_kvstore_ram_capture(ds4_kvstore *kc,
+                             ds4_engine *engine,
+                             ds4_session *session,
+                             const char *reason,
+                             const char *cache_text_override,
+                             uint8_t cache_text_ext,
+                             const char *cache_text_key,
+                             const ds4_kvstore_trailer_hooks *hooks,
+                             uint64_t *link);
+void ds4_kvstore_ram_drop(ds4_kvstore *kc, uint64_t id, const char *reason);
+bool ds4_kvstore_ram_write_next(ds4_kvstore *kc);
+void ds4_kvstore_ram_wait_writes(ds4_kvstore *kc);
 
 bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
                              uint32_t *text_bytes);

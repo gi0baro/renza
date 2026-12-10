@@ -100,6 +100,27 @@ struct RequestStats {
 };
 
 class Session;
+struct SessionCopyData;
+
+// A frozen conversation in host RAM. Capture and install run on the engine thread. A write may run on another
+// thread while the engine serves a request. The caller must not capture into, move or destroy the copy during it.
+class SessionCopy {
+public:
+    SessionCopy() = default;
+    SessionCopy(SessionCopy&&) noexcept = default;
+    SessionCopy& operator=(SessionCopy&&) noexcept = default;
+    SessionCopy(const SessionCopy&) = delete;
+    SessionCopy& operator=(const SessionCopy&) = delete;
+
+    size_t bytes() const;   // zero for an empty copy
+    const std::vector<int32_t>& tokens() const;   // consumed history, valid until capture, move or destruction
+    // Writes the same Strata session file as Session::save, without an engine. kOk or kRefused with `error`.
+    int write(const std::string& path, std::string& error) const;
+
+private:
+    friend class Session;
+    std::shared_ptr<SessionCopyData> data_;
+};
 
 // One engine per process, for the life of the process: a second open is refused, even after close.  Engines are
 // heap objects that never move.
@@ -192,6 +213,11 @@ public:
     // the restored history; kInvalidated when the transfer failed after the device state was touched (the
     // conversation is dropped: the next sync reads from 0); kRefused while a request is open; kDead.
     int load(const std::string& path, std::vector<int32_t>& tokens);
+    // Like save, into RAM. kOk, kUnavailable, kRefused or kDead. Admission refusal preserves any previous copy.
+    // If capture fails after taking its K/V buffers for reuse, the copy is empty; the live state is not changed.
+    int capture(SessionCopy& copy);
+    // Like load, from RAM. kOk, kRefused, kInvalidated or kDead; the copy is never consumed.
+    int install(const SessionCopy& copy, std::vector<int32_t>& tokens);
     int64_t ctx() const;
     // Why the last call was refused, interrupted, invalidated or died.
     const std::string& error() const;

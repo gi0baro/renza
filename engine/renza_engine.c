@@ -210,3 +210,39 @@ int renza_session_load(renza_session *s, FILE *fp, uint64_t bytes, char *err, si
     default: abort();
     }
 }
+
+static int snapshots_unavailable(char *err, size_t errlen) {
+    renza_set_err(err, errlen, "this engine does not support session snapshots");
+    return RENZA_UNAVAILABLE;
+}
+
+int renza_session_capture(renza_session *s, renza_snapshot **snap, char *err, size_t errlen) {
+    if (!s->engine) return renza_session_no_engine(err, errlen);
+    switch (s->engine->family) {
+    case RENZA_MODEL_QWEN4: return strata_session_capture(s, snap, err, errlen);
+    case RENZA_MODEL_DEEPSEEK41: return snapshots_unavailable(err, errlen);
+    default: abort();
+    }
+}
+
+int renza_session_install(renza_session *s, const renza_snapshot *snap, char *err, size_t errlen) {
+    if (!s->engine) return renza_session_no_engine(err, errlen);
+    switch (s->engine->family) {
+    case RENZA_MODEL_QWEN4: return strata_session_install(s, snap, err, errlen);
+    case RENZA_MODEL_DEEPSEEK41: return snapshots_unavailable(err, errlen);
+    default: abort();
+    }
+}
+
+/* Only the Strata engine makes snapshots, so these take no family. */
+int renza_snapshot_write(const renza_snapshot *snap, const char *path, char *err, size_t errlen) {
+    return strata_snapshot_write(snap, path, err, errlen);
+}
+
+size_t renza_snapshot_bytes(const renza_snapshot *snap) {
+    return strata_snapshot_bytes(snap);
+}
+
+void renza_snapshot_free(renza_snapshot *snap) {
+    strata_snapshot_free(snap);
+}

@@ -22,7 +22,7 @@ case $1 in
             --pack "$RENZA_DATA/qwen/pack"
             --mtp-model "$RENZA_DATA/qwen/mtp/rt"
             --vision "$RENZA_MODELS/mmproj-Swift-Qwen3.8-Flash-Next-BF16.gguf"
-            --kv-disk-dir "$RENZA_KV_DIR" --kv-disk-space-mb 8192
+            --kv-disk-dir "$RENZA_KV_DIR" --kv-disk-space-mb 8192 --kv-ram-sessions 3
             --
             --ple-gguf "$native"
             --expert-profile "$RENZA_DATA/qwen/expert-profile.bin"

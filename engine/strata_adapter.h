@@ -30,6 +30,11 @@ void strata_session_rewind(renza_session *s, int pos);
 void strata_session_invalidate(renza_session *s);
 int strata_session_save(renza_session *s, const char *path, char *err, size_t errlen);
 int strata_session_load(renza_session *s, FILE *fp, uint64_t bytes, char *err, size_t errlen);
+int strata_session_capture(renza_session *s, renza_snapshot **snap, char *err, size_t errlen);
+int strata_session_install(renza_session *s, const renza_snapshot *snap, char *err, size_t errlen);
+int strata_snapshot_write(const renza_snapshot *snap, const char *path, char *err, size_t errlen);
+size_t strata_snapshot_bytes(const renza_snapshot *snap);
+void strata_snapshot_free(renza_snapshot *snap);
 
 #ifdef __cplusplus
 }

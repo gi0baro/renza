@@ -44,7 +44,7 @@ enum {
     /* sync stopped because the cancel callback returned true. */
     RENZA_INTERRUPTED = -2,
     RENZA_ENGINE_DEAD = -3,
-    /* renza_session_save: the session is not at a point it can save. */
+    /* No saveable checkpoint, or the engine does not support snapshots. */
     RENZA_UNAVAILABLE = -4,
 };
 
@@ -55,6 +55,7 @@ enum {
 
 typedef struct renza_engine renza_engine;
 typedef struct renza_session renza_session;
+typedef struct renza_snapshot renza_snapshot;
 
 typedef struct {
     int *v;
@@ -377,6 +378,34 @@ int renza_session_save(renza_session *s, const char *path, char *err, size_t err
  * transfer, invalidates the session (the engine stays usable).
  * RENZA_ENGINE_DEAD only when the engine was or went dead (a device fault). */
 int renza_session_load(renza_session *s, FILE *fp, uint64_t bytes, char *err, size_t errlen);
+
+/* A saved conversation in host RAM. Snapshots are not synchronised: capture
+ * and install run on the engine thread, outside callbacks. Do not capture
+ * into or free a snapshot while another thread writes it.
+ *
+ * Pass *snap == NULL for a new snapshot, or update an existing one (Strata
+ * can reuse its unchanged prefix). Same availability, image refusal and
+ * request-ending behaviour as save. RENZA_OK on success; RENZA_UNAVAILABLE
+ * without the feature or a saveable checkpoint, RENZA_ERROR on refusal, or
+ * RENZA_ENGINE_DEAD. On failure *snap is unchanged or empty (NULL, zero
+ * bytes), never a partial snapshot: test *snap afterwards. A failed capture
+ * may have freed the snapshot passed, so keep no other pointer to it. */
+int renza_session_capture(renza_session *s, renza_snapshot **snap, char *err, size_t errlen);
+/* Does not consume snap. Ends the request in flight. As for load, success
+ * restores the saved history, unread-token state and checkpoint; a refusal
+ * (also a snapshot taken with another model or engine configuration) leaves
+ * the history alone, a transfer failure invalidates it. RENZA_OK,
+ * RENZA_ERROR, RENZA_ENGINE_DEAD, or RENZA_UNAVAILABLE on an engine without
+ * snapshots. */
+int renza_session_install(renza_session *s, const renza_snapshot *snap, char *err, size_t errlen);
+/* Writes the same file as save, using only snap. May run on another thread
+ * while the session serves a request. RENZA_OK, or RENZA_ERROR with no file
+ * left at path. */
+int renza_snapshot_write(const renza_snapshot *snap, const char *path, char *err, size_t errlen);
+/* Host bytes held; zero for NULL. */
+size_t renza_snapshot_bytes(const renza_snapshot *snap);
+/* Accepts NULL. */
+void renza_snapshot_free(renza_snapshot *snap);
 
 /* Read-only queries. */
 int renza_session_pos(const renza_session *s);
