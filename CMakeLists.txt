@@ -129,6 +129,10 @@ add_executable(renza-server-tests server/ds4_server.c)
 target_compile_definitions(renza-server-tests PRIVATE DS4_SERVER_TEST)
 target_compile_options(renza-server-tests PRIVATE ${RENZA_C_FLAGS} -Wno-unused-function)
 target_link_libraries(renza-server-tests PRIVATE renza_server renza_engine)
+target_include_directories(renza-server-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/engine)
+target_link_options(renza-server-tests PRIVATE
+    -Wl,--wrap=renza_engine_spec -Wl,--wrap=renza_session_sync_multimodal -Wl,--wrap=renza_session_decode
+    -Wl,--wrap=renza_session_capture -Wl,--wrap=renza_session_install)
 
 # The shim over the stub's saved histories, with fake generation in the test.
 add_executable(renza-shim-tests engine/stub/shim_test.c)

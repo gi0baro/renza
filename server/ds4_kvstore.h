@@ -88,6 +88,10 @@ typedef struct {
     size_t trailer_bytes;
     uint64_t used;
     uint64_t write_seq;
+    /* A pause leaves the entry key-less (text is NULL: no lookup finds it and
+     * no file is written) until the next capture into it, and held (never a
+     * victim, never replaced) until its resume or its drop. */
+    bool held;
 } ds4_kvstore_ram;
 
 /* The caller's lock over the store; wait releases it until a write ends. */
@@ -250,6 +254,16 @@ bool ds4_kvstore_ram_capture(ds4_kvstore *kc,
                              const char *cache_text_key,
                              const ds4_kvstore_trailer_hooks *hooks,
                              uint64_t *link);
+/* An answer in flight gives the engine away: captures the live session into
+ * *link's copy (or a free entry, or the copy unused for longest that is not
+ * held), which becomes key-less and held; *link is set to it.  False when
+ * nothing was captured: *link is 0 if the session's copy was lost, unchanged
+ * otherwise, and the answer keeps the engine. */
+bool ds4_kvstore_ram_pause(ds4_kvstore *kc, ds4_session *session, uint64_t *link);
+/* Installs the held copy id and releases it; it stays key-less.  False when
+ * the answer cannot go on: the copy is dropped (an id that is not held is
+ * left alone). */
+bool ds4_kvstore_ram_resume(ds4_kvstore *kc, ds4_session *session, uint64_t id);
 void ds4_kvstore_ram_drop(ds4_kvstore *kc, uint64_t id, const char *reason);
 bool ds4_kvstore_ram_write_next(ds4_kvstore *kc);
 void ds4_kvstore_ram_wait_writes(ds4_kvstore *kc);

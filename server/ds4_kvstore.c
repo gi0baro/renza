@@ -1227,12 +1227,16 @@ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
  * A copy is found by the same text-prefix rule as a file and wins over the
  * file of the same key. */
 
-static void kv_ram_clear(ds4_kvstore_ram *c) {
-    ds4_session_snapshot_free(&c->snap);
+static void kv_ram_free_metadata(ds4_kvstore_ram *c) {
     free(c->text);
     free(c->key);
     free(c->reason);
     free(c->trailer);
+}
+
+static void kv_ram_clear(ds4_kvstore_ram *c) {
+    ds4_session_snapshot_free(&c->snap);
+    kv_ram_free_metadata(c);
     memset(c, 0, sizeof(*c));
 }
 
@@ -1250,6 +1254,7 @@ void ds4_kvstore_ram_open(ds4_kvstore *kc, int count, ds4_kvstore_ram_sync sync)
     kc->ram_sync = sync;
 }
 
+/* Only a keyed entry has a write pending: the key below is never NULL. */
 static void kv_ram_wait(ds4_kvstore *kc, const ds4_kvstore_ram *c) {
     if (c->write_seq == 0) return;
     const double t0 = kv_now_sec();
@@ -1275,7 +1280,7 @@ static void kv_ram_drop_copy(ds4_kvstore *kc, ds4_kvstore_ram *c, const char *re
     kv_ram_wait(kc, c);
     kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
             "%s: kv cache ram dropped tokens=%u key=%s reason=%s",
-            kv_log_name(kc), c->tokens, c->key, reason);
+            kv_log_name(kc), c->tokens, c->key ? c->key : "none", reason);
     kv_ram_clear(c);
 }
 
@@ -1285,11 +1290,12 @@ void ds4_kvstore_ram_drop(ds4_kvstore *kc, uint64_t id, const char *reason) {
 }
 
 /* The live session's own copy, then a copy of the same key (the store keeps
- * one entry per key), a free entry, or the copy unused for longest. */
+ * one entry per key; none for a NULL sha, a pause), a free entry, or the copy
+ * unused for longest.  Never a held copy: NULL when nothing else is left. */
 static ds4_kvstore_ram *kv_ram_target(ds4_kvstore *kc, uint64_t link,
                                       const char sha[41]) {
     ds4_kvstore_ram *own = kv_ram_find_id(kc, link);
-    if (own) return own;
+    if (own && !own->held) return own;
     ds4_kvstore_ram *same = NULL, *unused = NULL, *oldest = NULL;
     for (int i = 0; i < kc->ram_count; i++) {
         ds4_kvstore_ram *c = &kc->ram[i];
@@ -1297,7 +1303,8 @@ static ds4_kvstore_ram *kv_ram_target(ds4_kvstore *kc, uint64_t link,
             if (!unused) unused = c;
             continue;
         }
-        if (!strcmp(c->sha, sha)) same = c;
+        if (c->held) continue;
+        if (sha && c->text && !strcmp(c->sha, sha)) same = c;
         if (!oldest || c->used < oldest->used) oldest = c;
     }
     return same ? same : unused ? unused : oldest;
@@ -1355,13 +1362,18 @@ bool ds4_kvstore_ram_capture(ds4_kvstore *kc,
 
     char sha[41];
     ds4_kvstore_sha1_bytes_hex(text, text_len, sha);
-    char *path = ds4_kvstore_path_for_sha(kc, sha);
     ds4_kvstore_ram *c = kv_ram_target(kc, *link, sha);
+    if (!c) {
+        free(trailer);
+        free(text);
+        return false;
+    }
+    char *path = ds4_kvstore_path_for_sha(kc, sha);
     kv_ram_wait(kc, c);
     if (c->id != 0 && c->id != *link && strcmp(c->sha, sha)) kv_ram_drop_copy(kc, c, "limit");
     for (int i = 0; i < kc->ram_count; i++) {
         ds4_kvstore_ram *other = &kc->ram[i];
-        if (other != c && other->id != 0 && !strcmp(other->sha, sha))
+        if (other != c && other->text && !strcmp(other->sha, sha))
             kv_ram_drop_copy(kc, other, "replaced");
     }
     const bool published = kv_cache_existing_compatible(kc, path, sha, text, text_len,
@@ -1382,10 +1394,7 @@ bool ds4_kvstore_ram_capture(ds4_kvstore *kc,
     }
     const double copy_ms = (kv_now_sec() - copy_t0) * 1000.0;
 
-    free(c->text);
-    free(c->key);
-    free(c->reason);
-    free(c->trailer);
+    kv_ram_free_metadata(c);
     if (c->id == 0) c->id = ++kc->ram_ids;
     memcpy(c->sha, sha, sizeof(c->sha));
     c->text = text;
@@ -1415,6 +1424,84 @@ bool ds4_kvstore_ram_capture(ds4_kvstore *kc,
     return true;
 }
 
+/* An unfinished answer has no lookup key or file. Keep the same snapshot
+ * across turns so the engine can reuse the prefix it last installed. */
+bool ds4_kvstore_ram_pause(ds4_kvstore *kc, ds4_session *session, uint64_t *link) {
+    const ds4_tokens *live = ds4_session_tokens(session);
+    if (!live) return false;
+    const int tokens = live->len;
+    ds4_kvstore_ram *c = kv_ram_target(kc, *link, NULL);
+    if (!c) {
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache ram pause failed tokens=%d: no available RAM entry",
+                kv_log_name(kc), tokens);
+        return false;
+    }
+    if (c->id != 0 && c->id != *link) kv_ram_drop_copy(kc, c, "limit");
+    else kv_ram_wait(kc, c);
+
+    char err[160] = {0};
+    const double copy_t0 = kv_now_sec();
+    if (ds4_session_save_snapshot(session, &c->snap, err, sizeof(err)) != 0) {
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache ram pause failed tokens=%d: %s",
+                kv_log_name(kc), tokens, err[0] ? err : "unknown error");
+        if (c->snap.len == 0) {
+            kv_ram_clear(c);
+            *link = 0;
+        }
+        return false;
+    }
+    const double copy_ms = (kv_now_sec() - copy_t0) * 1000.0;
+    kv_ram_free_metadata(c);
+    /* Everything but the copy goes: the entry describes no request boundary. */
+    *c = (ds4_kvstore_ram){
+        .id = c->id ? c->id : ++kc->ram_ids,
+        .snap = c->snap,
+        .tokens = (uint32_t)tokens,
+        .used = ++kc->ram_clock,
+        .held = true,
+    };
+    *link = c->id;
+    kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+            "%s: kv cache ram paused tokens=%d size=%.2f MiB copy=%.1f ms",
+            kv_log_name(kc), tokens, (double)c->snap.len / (1024.0 * 1024.0), copy_ms);
+    return true;
+}
+
+bool ds4_kvstore_ram_resume(ds4_kvstore *kc, ds4_session *session, uint64_t id) {
+    ds4_kvstore_ram *c = kv_ram_find_id(kc, id);
+    if (!c || !c->held) {
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache ram resume failed tokens=0: no such held entry", kv_log_name(kc));
+        return false;
+    }
+    char err[160] = {0};
+    const double load_t0 = kv_now_sec();
+    if (ds4_session_load_snapshot(session, &c->snap, err, sizeof(err)) != 0) {
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache ram resume failed tokens=%u: %s",
+                kv_log_name(kc), c->tokens, err[0] ? err : "unknown error");
+        kv_ram_drop_copy(kc, c, "install-failed");
+        return false;
+    }
+    const ds4_tokens *loaded = ds4_session_tokens(session);
+    if (!loaded || loaded->len != (int)c->tokens) {
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache ram resume failed tokens=%u: restored %d tokens",
+                kv_log_name(kc), c->tokens, loaded ? loaded->len : -1);
+        ds4_session_invalidate(session);
+        kv_ram_drop_copy(kc, c, "corrupt");
+        return false;
+    }
+    c->held = false;
+    c->used = ++kc->ram_clock;
+    kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+            "%s: kv cache ram resumed tokens=%u load=%.1f ms",
+            kv_log_name(kc), c->tokens, (kv_now_sec() - load_t0) * 1000.0);
+    return true;
+}
+
 static ds4_kvstore_ram *kv_ram_find_text_prefix(ds4_kvstore *kc,
                                                 const char *prompt_text,
                                                 size_t prompt_bytes,
@@ -1423,7 +1510,7 @@ static ds4_kvstore_ram *kv_ram_find_text_prefix(ds4_kvstore *kc,
     ds4_kvstore_ram *best = NULL;
     for (int i = 0; i < kc->ram_count; i++) {
         ds4_kvstore_ram *c = &kc->ram[i];
-        if (c->id == 0 || c->text_bytes > prompt_bytes) continue;
+        if (!c->text || c->text_bytes > prompt_bytes) continue;
         if ((int)c->tokens < kc->opt.min_tokens) continue;
         if (c->model_id != (uint8_t)model_id) continue;
         if ((uint32_t)ctx_size < c->ctx_size) continue;

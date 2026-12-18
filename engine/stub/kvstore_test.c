@@ -349,6 +349,267 @@ static void test_ram_install_failure_falls_back(ds4_engine *e, const char *dir) 
     ds4_kvstore_close(&kc);
 }
 
+static ds4_session *checkpoint(ds4_engine *e, const char *text) {
+    ds4_tokens tokens = {0};
+    ds4_session *s = session_of(e, text, &tokens);
+    ds4_tokens_free(&tokens);
+    return s;
+}
+
+/* A key-less entry that passes every filter of the lookup but the one on its
+ * text. */
+static void pass_lookup_filters(ds4_kvstore_ram *c, ds4_engine *e) {
+    c->model_id = (uint8_t)ds4_engine_model_id(e);
+    c->quant_bits = (uint8_t)ds4_engine_routed_quant_bits(e);
+}
+
+static bool write_trailer(void *ud, FILE *fp, const char *text, uint64_t *written) {
+    (void)ud;
+    *written = fwrite(text, 1, strlen(text), fp);
+    return *written == strlen(text);
+}
+
+static const ds4_kvstore_trailer_hooks trailer_hooks = {
+    .ext_flag = DS4_KVSTORE_EXT_TOOL_MAP,
+    .write = write_trailer,
+};
+
+static void test_pause_linked(ds4_engine *e, const char *dir) {
+    ds4_kvstore kc = {0};
+    open_ram_store(&kc, dir, RAM_COPIES);
+    ds4_session *first = checkpoint(e, FIRST_TURN);
+    ds4_session *s = checkpoint(e, CONVERSATION);
+    uint64_t link = 0, hit = 0;
+    CHECK(ds4_kvstore_ram_capture(&kc, e, first, "evict", NULL, 0, NULL, &trailer_hooks, &link));
+    CHECK(ds4_kvstore_ram_write_next(&kc));
+    const ds4_kvstore_ram *c = &kc.ram[0];
+    const uint64_t own = link, used = c->used;
+    const uint8_t *copy = c->snap.ptr;
+    CHECK(c->trailer_bytes != 0 && c->text && c->key && c->reason);
+    CHECK(ds4_kvstore_ram_pause(&kc, s, &link));
+    CHECK(link == own && c->id == own && c->snap.ptr == copy && c->held && c->used > used);
+    CHECK(c->tokens == (uint32_t)ds4_session_tokens(s)->len && c->write_seq == 0);
+    CHECK(!c->text && !c->text_bytes && !c->sha[0] && !c->key && !c->reason &&
+          !c->trailer && !c->trailer_bytes && !c->ext_flags);
+    CHECK(!ds4_kvstore_ram_write_next(&kc) && file_tokens(&kc, CONVERSATION) == 0);
+    pass_lookup_filters(&kc.ram[0], e);
+    CHECK(load(&kc, e, CONVERSATION, &hit) == ds4_session_tokens(first)->len && hit == 0);
+    CHECK(load(&kc, e, OTHER_PROMPT, &hit) == 0);
+    CHECK(strstr(log_text, "kv cache ram paused tokens=") != NULL);
+
+    ds4_session_free_test_checkpoint(s);
+    ds4_session_free_test_checkpoint(first);
+    ds4_kvstore_close(&kc);
+}
+
+static void test_pause_free(ds4_engine *e, const char *dir) {
+    ds4_kvstore kc = {0};
+    open_ram_store(&kc, dir, RAM_COPIES_FULL);
+    ds4_session *a = checkpoint(e, COLOURS);
+    ds4_session *b = checkpoint(e, NUMBERS);
+    uint64_t first = 0, link = 0, hit = 0;
+    CHECK(capture(&kc, e, a, &first));
+    CHECK(ds4_kvstore_ram_pause(&kc, b, &link));
+    CHECK(link != 0 && link != first && kc.ram[1].id == link && kc.ram[1].held);
+    CHECK(waits == 0 && load(&kc, e, COLOURS, &hit) == ds4_session_tokens(a)->len && hit == first);
+    CHECK(ds4_kvstore_ram_write_next(&kc) && !ds4_kvstore_ram_write_next(&kc));
+
+    ds4_session_free_test_checkpoint(b);
+    ds4_session_free_test_checkpoint(a);
+    ds4_kvstore_close(&kc);
+}
+
+static void test_pause_limit(ds4_engine *e, const char *dir) {
+    ds4_kvstore kc = {0};
+    open_ram_store(&kc, dir, RAM_COPIES);
+    ds4_session *a = checkpoint(e, COLOURS);
+    ds4_session *b = checkpoint(e, NUMBERS);
+    ds4_session *c = checkpoint(e, CONVERSATION);
+    ds4_session *d = checkpoint(e, OTHER_PROMPT);
+    uint64_t held = 0, oldest = 0, newer = 0, link = 0;
+    CHECK(ds4_kvstore_ram_pause(&kc, a, &held));
+    CHECK(capture(&kc, e, b, &oldest) && capture(&kc, e, c, &newer));
+    CHECK(ds4_kvstore_ram_pause(&kc, d, &link));
+    CHECK(link != oldest && kc.ram[1].id == link && kc.ram[1].held);
+    CHECK(waits == 1 && file_tokens(&kc, NUMBERS) == (uint32_t)ds4_session_tokens(b)->len);
+    CHECK(strstr(log_text, "key=token-text reason=limit") != NULL);
+    CHECK(ds4_kvstore_ram_pause(&kc, c, &newer));
+    const uint64_t clock = kc.ram_clock;
+    uint64_t none = 0;
+    CHECK(!ds4_kvstore_ram_pause(&kc, b, &none));
+    CHECK(none == 0 && kc.ram_clock == clock && strstr(log_text, "ram pause failed tokens=") != NULL);
+    CHECK(kc.ram[0].id == held && kc.ram[0].held && kc.ram[1].id == link && kc.ram[1].held &&
+          kc.ram[2].id == newer && kc.ram[2].held);
+
+    ds4_session_free_test_checkpoint(d);
+    ds4_session_free_test_checkpoint(c);
+    ds4_session_free_test_checkpoint(b);
+    ds4_session_free_test_checkpoint(a);
+    ds4_kvstore_close(&kc);
+}
+
+static void test_pause_waits(ds4_engine *e, const char *dir) {
+    ds4_kvstore kc = {0};
+    open_ram_store(&kc, dir, RAM_COPIES);
+    ds4_session *first = checkpoint(e, FIRST_TURN);
+    ds4_session *s = checkpoint(e, CONVERSATION);
+    uint64_t link = 0;
+    CHECK(capture(&kc, e, first, &link) && file_tokens(&kc, FIRST_TURN) == 0);
+    CHECK(ds4_kvstore_ram_pause(&kc, s, &link));
+    CHECK(waits == 1 && file_tokens(&kc, FIRST_TURN) == (uint32_t)ds4_session_tokens(first)->len);
+    CHECK(strstr(log_text, "ram waited for file write") != NULL && !ds4_kvstore_ram_write_next(&kc));
+
+    ds4_session_free_test_checkpoint(s);
+    ds4_session_free_test_checkpoint(first);
+    ds4_kvstore_close(&kc);
+}
+
+static void test_pause_refused(ds4_engine *e, const char *dir) {
+    ds4_kvstore kc = {0};
+    open_ram_store(&kc, dir, RAM_COPIES_FULL);
+    ds4_session *first = checkpoint(e, FIRST_TURN);
+    ds4_session *s = checkpoint(e, CONVERSATION);
+    uint64_t link = 0, none = 0, hit = 0;
+    CHECK(capture(&kc, e, first, &link) && ds4_kvstore_ram_write_next(&kc));
+    const uint64_t own = link, used = kc.ram[0].used;
+    setenv("RENZA_STUB_NO_SNAPSHOTS", "1", 1);
+    CHECK(!ds4_kvstore_ram_pause(&kc, s, &link));
+    CHECK(!ds4_kvstore_ram_pause(&kc, s, &none));
+    unsetenv("RENZA_STUB_NO_SNAPSHOTS");
+    CHECK(none == 0 && kc.ram[1].id == 0 && !kc.ram[1].held);
+    CHECK(link == own && kc.ram[0].used == used && !kc.ram[0].held);
+    CHECK(load(&kc, e, FIRST_TURN, &hit) == ds4_session_tokens(first)->len && hit == own);
+    CHECK(strstr(log_text, "ram pause failed tokens=") != NULL && strstr(log_text, "snapshots disabled") != NULL);
+
+    ds4_session_free_test_checkpoint(s);
+    ds4_session_free_test_checkpoint(first);
+    ds4_kvstore_close(&kc);
+}
+
+static void test_resume(ds4_engine *e, const char *dir) {
+    ds4_kvstore kc = {0};
+    open_ram_store(&kc, dir, RAM_COPIES);
+    ds4_session *a = checkpoint(e, COLOURS);
+    ds4_session *b = checkpoint(e, NUMBERS);
+    uint64_t link = 0, hit = 0;
+    CHECK(ds4_kvstore_ram_pause(&kc, a, &link));
+    kc.continued_last_store_tokens = MIN_TOKENS;
+    CHECK(ds4_kvstore_ram_resume(&kc, b, link));
+    CHECK(tokens_equal(ds4_session_tokens(b), ds4_session_tokens(a)) && ds4_session_checkpoint_valid(b));
+    CHECK(kc.continued_last_store_tokens == MIN_TOKENS);
+    CHECK(kc.ram[0].id == link && !kc.ram[0].held && !kc.ram[0].text);
+    pass_lookup_filters(&kc.ram[0], e);
+    CHECK(load(&kc, e, COLOURS, &hit) == 0 && !ds4_kvstore_ram_write_next(&kc));
+    CHECK(strstr(log_text, "kv cache ram resumed tokens=") != NULL);
+
+    ds4_session_free_test_checkpoint(b);
+    ds4_session_free_test_checkpoint(a);
+    ds4_kvstore_close(&kc);
+}
+
+static void test_resume_refused(ds4_engine *e, const char *dir) {
+    ds4_kvstore kc = {0};
+    open_ram_store(&kc, dir, RAM_COPIES);
+    ds4_session *a = checkpoint(e, COLOURS);
+    ds4_session *b = checkpoint(e, NUMBERS);
+    uint64_t link = 0;
+    CHECK(ds4_kvstore_ram_pause(&kc, a, &link));
+    setenv("RENZA_STUB_NO_SNAPSHOTS", "1", 1);
+    CHECK(!ds4_kvstore_ram_resume(&kc, b, link));
+    unsetenv("RENZA_STUB_NO_SNAPSHOTS");
+    CHECK(ds4_session_checkpoint_valid(b) && !tokens_equal(ds4_session_tokens(b), ds4_session_tokens(a)));
+    CHECK(!kc.ram[0].id && !kc.ram[0].snap.ptr && !kc.ram[0].held);
+    CHECK(strstr(log_text, "ram resume failed tokens=") != NULL && strstr(log_text, "snapshots disabled") != NULL);
+    CHECK(strstr(log_text, "key=none reason=install-failed") != NULL);
+
+    ds4_session_free_test_checkpoint(b);
+    ds4_session_free_test_checkpoint(a);
+    ds4_kvstore_close(&kc);
+}
+
+static void test_capture_skips_held(ds4_engine *e, const char *dir) {
+    ds4_kvstore kc = {0};
+    open_ram_store(&kc, dir, RAM_COPIES_FULL);
+    ds4_session *a = checkpoint(e, COLOURS);
+    ds4_session *b = checkpoint(e, NUMBERS);
+    ds4_session *c = checkpoint(e, CONVERSATION);
+    uint64_t held = 0, released = 0, link = 0;
+    CHECK(ds4_kvstore_ram_pause(&kc, a, &held));
+    CHECK(ds4_kvstore_ram_pause(&kc, b, &released) && ds4_kvstore_ram_resume(&kc, b, released));
+    CHECK(capture(&kc, e, c, &link) && link != released && link != held);
+    CHECK(strstr(log_text, "key=none reason=limit") != NULL);
+    link = 0;
+    CHECK(capture(&kc, e, b, &link));
+    CHECK(ds4_kvstore_ram_resume(&kc, b, held));
+    CHECK(tokens_equal(ds4_session_tokens(b), ds4_session_tokens(a)));
+    ds4_kvstore_ram_wait_writes(&kc);
+
+    ds4_session_free_test_checkpoint(c);
+    ds4_session_free_test_checkpoint(b);
+    ds4_session_free_test_checkpoint(a);
+    ds4_kvstore_close(&kc);
+}
+
+static void test_capture_all_held(ds4_engine *e, const char *dir) {
+    ds4_kvstore kc = {0};
+    open_ram_store(&kc, dir, RAM_COPIES_FULL);
+    ds4_session *a = checkpoint(e, COLOURS);
+    ds4_session *b = checkpoint(e, NUMBERS);
+    ds4_session *c = checkpoint(e, CONVERSATION);
+    uint64_t first = 0, second = 0, link = 0;
+    CHECK(ds4_kvstore_ram_pause(&kc, a, &first) && ds4_kvstore_ram_pause(&kc, b, &second));
+    CHECK(!capture(&kc, e, c, &link) && !ds4_kvstore_ram_write_next(&kc));
+    CHECK(ds4_kvstore_ram_resume(&kc, c, first) && tokens_equal(ds4_session_tokens(c), ds4_session_tokens(a)));
+    CHECK(ds4_kvstore_ram_resume(&kc, c, second) && tokens_equal(ds4_session_tokens(c), ds4_session_tokens(b)));
+
+    ds4_session_free_test_checkpoint(c);
+    ds4_session_free_test_checkpoint(b);
+    ds4_session_free_test_checkpoint(a);
+    ds4_kvstore_close(&kc);
+}
+
+static void test_drop_held(ds4_engine *e, const char *dir) {
+    ds4_kvstore kc = {0};
+    open_ram_store(&kc, dir, RAM_COPIES);
+    ds4_session *s = checkpoint(e, COLOURS);
+    uint64_t link = 0;
+    CHECK(ds4_kvstore_ram_pause(&kc, s, &link));
+    ds4_kvstore_ram_drop(&kc, link, "disconnect");
+    CHECK(!kc.ram[0].id && !kc.ram[0].held && !kc.ram[0].snap.ptr);
+    CHECK(strstr(log_text, "key=none reason=disconnect") != NULL);
+    CHECK(!ds4_kvstore_ram_resume(&kc, s, link) && ds4_session_checkpoint_valid(s));
+    CHECK(strstr(log_text, "ram resume failed tokens=0:") != NULL);
+
+    ds4_session_free_test_checkpoint(s);
+    ds4_kvstore_close(&kc);
+}
+
+static void test_capture_after_resume(ds4_engine *e, const char *dir) {
+    ds4_kvstore kc = {0};
+    open_ram_store(&kc, dir, RAM_COPIES);
+    ds4_session *first = checkpoint(e, FIRST_TURN);
+    ds4_session *s = checkpoint(e, CONVERSATION);
+    uint64_t link = 0, hit = 0;
+    CHECK(ds4_kvstore_ram_pause(&kc, first, &link) && ds4_kvstore_ram_resume(&kc, first, link));
+    const uint64_t own = link;
+    const ds4_kvstore_ram *c = &kc.ram[0];
+    const uint8_t *copy = c->snap.ptr;
+    CHECK(ds4_kvstore_ram_capture(&kc, e, s, "evict", NULL, 0, NULL, &trailer_hooks, &link));
+    CHECK(link == own && c->snap.ptr == copy && !c->held && c->write_seq != 0);
+    CHECK(c->key && !strcmp(c->key, "token-text") && c->reason && !strcmp(c->reason, "evict"));
+    CHECK(c->text && !strcmp(c->text, CONVERSATION) && c->trailer_bytes == strlen(CONVERSATION));
+    CHECK(load(&kc, e, CONVERSATION, &hit) == ds4_session_tokens(s)->len && hit == own);
+    CHECK(file_tokens(&kc, CONVERSATION) == 0 && ds4_kvstore_ram_write_next(&kc));
+    ds4_kvstore_close(&kc);
+
+    ds4_kvstore fresh = {0};
+    open_ram_store(&fresh, dir, RAM_COPIES);
+    CHECK(load(&fresh, e, CONVERSATION, &hit) == ds4_session_tokens(s)->len && hit == 0);
+    ds4_kvstore_close(&fresh);
+    ds4_session_free_test_checkpoint(s);
+    ds4_session_free_test_checkpoint(first);
+}
+
 static void run(const char *what, void (*test)(ds4_engine *, const char *), ds4_engine *e) {
     char dir[] = "/tmp/renza-kvstore-ram-tests.XXXXXX";
     if (!mkdtemp(dir)) {
@@ -395,6 +656,17 @@ int main(int argc, char **argv) {
     run("limit drops the copy unused for longest", test_ram_limit_drops_oldest, e);
     run("leaving again waits for the previous write", test_ram_leaving_again_waits, e);
     run("refused install falls back to the file", test_ram_install_failure_falls_back, e);
+    run("pause keeps the linked copy but not its key", test_pause_linked, e);
+    run("pause without a link takes a free entry", test_pause_free, e);
+    run("pause skips held entries and fails when all are held", test_pause_limit, e);
+    run("pause waits for the previous write", test_pause_waits, e);
+    run("refused pause preserves the previous copy and key", test_pause_refused, e);
+    run("resume installs the paused tokens without a lookup key", test_resume, e);
+    run("refused resume drops the paused copy", test_resume_refused, e);
+    run("capture can replace a resumed copy but not a held one", test_capture_skips_held, e);
+    run("capture fails when all entries are held", test_capture_all_held, e);
+    run("disconnect drops a held copy", test_drop_held, e);
+    run("departure after resume restores the key and queues the file", test_capture_after_resume, e);
     ds4_engine_close(e);
     if (failures) {
         fprintf(stderr, "renza-kvstore-tests: %d failed\n", failures);

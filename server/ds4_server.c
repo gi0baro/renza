@@ -10165,6 +10165,9 @@ struct server_slot {
     /* The KV store's RAM copy this session was last captured into or installed
      * from, while every request since continued it; 0 when none. */
     uint64_t kv_ram_copy;
+    /* The engine may still have the paused frontier, but it is neither a
+     * live prefix for another request nor a checkpoint to persist. */
+    bool live_paused;
     /* Wall time of the last completed job on this slot, stamped by the slot
      * worker; drives the staleness tiers in job_slot_score(). */
     time_t last_used;
@@ -10329,6 +10332,12 @@ struct server {
     pthread_cond_t clients_cv;
     job *head;
     job *tail;
+    /* mu and cv cover the queue and turn. Only the decode loop's fast
+     * check of whether anyone else is waiting runs without mu. */
+    int parallel_turn_tokens;
+    int turn_workers;
+    bool turn_busy;
+    _Atomic bool turn_pending;
     bool stopping;
     int clients;
     FILE *trace;
@@ -10377,6 +10386,10 @@ struct job {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     job *next;
+    /* Only the owning worker writes these flags and unlinks a parked job,
+     * all under s->mu. On abandonment it must skip slot cleanup. */
+    bool turn_parked;
+    bool turn_abandoned;
 };
 
 static bool job_cancelled(void *ud) {
@@ -11420,7 +11433,7 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
                                             const char *cache_text_override,
                                             uint8_t cache_text_ext,
                                             const char *cache_text_key) {
-    if (!s || !slot) return false;
+    if (!s || !slot || slot->live_paused) return false;
     char err[160] = {0};
     ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
     pthread_mutex_lock(&s->inference_mu);
@@ -11592,7 +11605,7 @@ static void kv_cache_ram_stop(server *s) {
 
 static void kv_cache_store_current(server *s, server_slot *slot,
                                    const char *reason) {
-    if (!s || !slot) return;
+    if (!s || !slot || slot->live_paused) return;
     const ds4_tokens *tokens = ds4_session_tokens(slot->session);
     if (!tokens) return;
 
@@ -11655,8 +11668,9 @@ static void kv_cache_restore_suppressed_continued(kv_disk_cache *kc,
 static int kv_cache_slot_continued_target(server *s, server_slot *slot,
                                           int live_tokens) {
     if (!s || !slot) return 0;
-    kv_disk_cache view = s->kv;
-    view.continued_last_store_tokens = slot->continued_last_store_tokens;
+    /* The writer can be updating the file index under kv_mu. */
+    kv_disk_cache view = {.enabled = s->kv.enabled, .opt = s->kv.opt,
+                          .continued_last_store_tokens = slot->continued_last_store_tokens};
     return kv_cache_continued_store_target(&view, live_tokens);
 }
 
@@ -11750,6 +11764,7 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
                                            prompt_text, effective_prompt, &lr,
                                            &hooks, responses_protocol);
     slot->kv_ram_copy = lr.ram_id;
+    if (loaded > 0) slot->live_paused = false;
     pthread_mutex_unlock(&s->kv_mu);
     pthread_mutex_unlock(&s->inference_mu);
     if (loaded > 0) {
@@ -11900,7 +11915,7 @@ typedef struct {
 static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
                                           const request *req) {
     slot_reuse pr = { REUSE_NONE, 0, 0, 0 };
-    if (!s || !slot || !slot->session || !req) return pr;
+    if (!s || !slot || !slot->session || slot->live_paused || !req) return pr;
     if (!ds4_session_checkpoint_valid(slot->session)) return pr;
     const ds4_tokens *live = ds4_session_tokens(slot->session);
     if (!live || live->len <= 0) return pr;
@@ -12064,7 +12079,7 @@ static void slot_refresh_live_text(server *s, server_slot *slot) {
     slot->live_text = NULL;
     slot->live_text_len = 0;
     slot->live_text_pos = 0;
-    if (!s || !slot->session ||
+    if (!s || !slot->session || slot->live_paused ||
         !ds4_session_checkpoint_valid(slot->session))
     {
         return;
@@ -12742,6 +12757,7 @@ static int server_session_sync(server *s, server_slot *slot,
     if (!s->batched_mode) {
         if (!server_prefill_enter(s, slot)) return DS4_SESSION_SYNC_INTERRUPTED;
         int rc = ds4_session_sync(slot->session, prompt, err, errlen);
+        if (rc == 0) slot->live_paused = false;
         server_prefill_leave(s);
         return rc;
     }
@@ -12810,6 +12826,7 @@ static int server_session_sync_multimodal(server *s, server_slot *slot,
         int rc = ds4_session_sync_multimodal(slot->session, prompt,
                                              images, image_count,
                                              err, errlen);
+        if (rc == 0) slot->live_paused = false;
         server_prefill_leave(s);
         return rc;
     }
@@ -13715,6 +13732,194 @@ static void *decode_worker_main(void *arg) {
     return NULL;
 }
 
+static void queue_append_locked(server *s, job *j) {
+    if (s->tail) s->tail->next = j; else s->head = j;
+    s->tail = j;
+    if (s->parallel_turn_tokens) s->turn_pending = true;
+}
+
+static bool queue_remove_locked(server *s, job *j) {
+    job *prev = NULL;
+    for (job *it = s->head; it; prev = it, it = it->next) {
+        if (it != j) continue;
+        if (prev) prev->next = it->next;
+        else s->head = it->next;
+        if (s->tail == it) s->tail = prev;
+        it->next = NULL;
+        if (s->parallel_turn_tokens) s->turn_pending = s->head != NULL;
+        return true;
+    }
+    return false;
+}
+
+/* Only when every worker owns a job must parked answers pass new requests. */
+static job *turn_next_locked(server *s) {
+    if (s->turn_busy) return NULL;
+    job *j = s->head;
+    if (s->turn_workers == s->kv.ram_count) {
+        while (j && !j->turn_parked) j = j->next;
+    }
+    return j;
+}
+
+static void turn_free_state(server_slot *slot) {
+    live_tool_state_free(&slot->responses_live);
+    live_tool_state_free(&slot->anthropic_live);
+    visible_live_free(&slot->thinking_live);
+    free(slot->live_text);
+    slot->live_text = NULL;
+    slot->live_text_len = 0;
+    slot->live_text_pos = 0;
+    slot->continued_last_store_tokens = 0;
+    slot->kv_ram_copy = 0;
+}
+
+/* The link moves separately, under kv_mu. Clients can see the bindings
+ * under tool_mu and the running job under model_mu. */
+static void turn_move_state(server *s, server_slot *to, server_slot *from) {
+    pthread_mutex_lock(&s->tool_mu);
+    to->responses_live = from->responses_live;
+    to->anthropic_live = from->anthropic_live;
+    to->thinking_live = from->thinking_live;
+    from->responses_live = (live_tool_state){0};
+    from->anthropic_live = (live_tool_state){0};
+    from->thinking_live = (visible_live_state){0};
+    pthread_mutex_unlock(&s->tool_mu);
+    to->live_text = from->live_text;
+    to->live_text_len = from->live_text_len;
+    to->live_text_pos = from->live_text_pos;
+    to->continued_last_store_tokens = from->continued_last_store_tokens;
+    from->live_text = NULL;
+    from->live_text_len = 0;
+    from->live_text_pos = 0;
+    from->continued_last_store_tokens = 0;
+    pthread_mutex_lock(&s->model_mu);
+    to->running = from->running;
+    from->running = NULL;
+    pthread_mutex_unlock(&s->model_mu);
+}
+
+typedef struct {
+    int start;
+    bool failed;
+    int tokens;
+    double waited;
+    bool first_step;
+} decode_turn;
+
+/* False leaves the answer running, with no further pause attempts. */
+static bool turn_pause(server *s, server_slot *slot, server_slot *parked,
+                       decode_turn *turn, int written) {
+    pthread_mutex_lock(&s->inference_mu);
+    pthread_mutex_lock(&s->kv_mu);
+    bool paused = ds4_kvstore_ram_pause(&s->kv, slot->session, &slot->kv_ram_copy);
+    if (paused) {
+        parked->kv_ram_copy = slot->kv_ram_copy;
+        slot->kv_ram_copy = 0;
+        slot->live_paused = true;
+        turn->tokens = ds4_session_pos(slot->session);
+    }
+    pthread_mutex_unlock(&s->kv_mu);
+    pthread_mutex_unlock(&s->inference_mu);
+    if (!paused) {
+        turn->failed = true;
+        return false;
+    }
+    ds4_session_set_cancel(slot->session, NULL, NULL);
+    turn_move_state(s, parked, slot);
+    server_log(DS4_LOG_GENERATION,
+               "ds4-server: turn paused tokens=%d written=%d turn=%d",
+               turn->tokens, written, written - turn->start);
+    return true;
+}
+
+/* Return NULL with the engine held, or the reason to drop the parked
+ * answer without touching the slot. */
+static const char *turn_wait(server *s, job *j, decode_turn *turn) {
+    pthread_mutex_lock(&s->mu);
+    double start = now_sec();
+    s->turn_busy = false;
+    j->turn_parked = true;
+    queue_append_locked(s, j);
+    pthread_cond_broadcast(&s->cv);
+    const char *reason = NULL;
+    for (;;) {
+        if (job_cancelled(j)) reason = "cancelled";
+        else if (s->stopping || g_stop_requested) reason = "shutdown";
+        if (reason || turn_next_locked(s) == j) break;
+        pthread_cond_wait(&s->cv, &s->mu);
+    }
+    queue_remove_locked(s, j);
+    j->turn_parked = false;
+    j->turn_abandoned = reason != NULL;
+    if (j->turn_abandoned) pthread_cond_broadcast(&s->cv);
+    else s->turn_busy = true;
+    pthread_mutex_unlock(&s->mu);
+    turn->waited = now_sec() - start;
+    return reason;
+}
+
+/* False ends this answer with the turn still held. The store disposes of
+ * the held entry even when the install fails. */
+static bool turn_resume(server *s, server_slot *slot, server_slot *parked, job *j) {
+    if (!slot->live_paused && s->kv.enabled &&
+        ds4_session_pos(slot->session) >= s->kv.opt.min_tokens)
+        kv_cache_store_current(s, slot, "evict");
+    slot->kv_ram_copy = 0;
+    slot->continued_last_store_tokens = 0;
+
+    pthread_mutex_lock(&s->inference_mu);
+    pthread_mutex_lock(&s->kv_mu);
+    bool restored = ds4_kvstore_ram_resume(&s->kv, slot->session, parked->kv_ram_copy);
+    pthread_mutex_unlock(&s->kv_mu);
+    pthread_mutex_unlock(&s->inference_mu);
+    /* As after a new prompt, retire the old bindings only once replaced.
+     * A refused install can leave the finished conversation intact. */
+    if (restored || !ds4_session_checkpoint_valid(slot->session)) {
+        pthread_mutex_lock(&s->tool_mu);
+        turn_free_state(slot);
+        pthread_mutex_unlock(&s->tool_mu);
+    }
+    if (!restored) return false;
+    slot->kv_ram_copy = parked->kv_ram_copy;
+    slot->live_paused = false;
+    turn_move_state(s, slot, parked);
+    ds4_session_set_cancel(slot->session, job_cancelled, j);
+    return true;
+}
+
+/* True means feed the selected token, whether we kept the turn or got it
+ * back. Installing a snapshot loses the shim's held token: never resample. */
+static bool turn_yield(server *s, server_slot *slot, job *j, decode_turn *turn,
+                       int written, double *decode_t0, double *last_log) {
+    server_slot parked = {0};
+    if (!turn_pause(s, slot, &parked, turn, written)) return true;
+    const char *reason = turn_wait(s, j, turn);
+    if (reason) {
+        pthread_mutex_lock(&s->kv_mu);
+        ds4_kvstore_ram_drop(&s->kv, parked.kv_ram_copy, reason);
+        pthread_mutex_unlock(&s->kv_mu);
+        turn_free_state(&parked);
+        return false;
+    }
+    *decode_t0 += turn->waited;
+    *last_log += turn->waited;
+    if (!turn_resume(s, slot, &parked, j)) {
+        turn_free_state(&parked);
+        return false;
+    }
+    turn->start = written;
+    turn->first_step = true;
+    return true;
+}
+
+static void turn_resumed(decode_turn *turn, double step) {
+    server_log(DS4_LOG_GENERATION,
+               "ds4-server: turn resumed tokens=%d waited=%.1f ms first_step=%.1f ms",
+               turn->tokens, turn->waited * 1000.0, step * 1000.0);
+    turn->first_step = false;
+}
+
 /* Execute one request on the worker-owned session.
  *
  * Clients resend full prompts as text.  The worker first tries the old exact
@@ -13732,14 +13937,14 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     err[0] = '\0';
     const bool multimodal = j->req.image_count != 0;
     pthread_mutex_lock(&s->inference_mu);
-    const int old_pos = ds4_session_pos(slot->session);
-    const int common = ds4_session_common_prefix(slot->session, &j->req.prompt);
+    const int old_pos = slot->live_paused ? 0 : ds4_session_pos(slot->session);
+    const int common = slot->live_paused ? 0 : ds4_session_common_prefix(slot->session, &j->req.prompt);
     const bool live_vision_match =
         ds4_session_vision_prefix_matches(slot->session,
                                          j->req.images, j->req.image_count);
     pthread_mutex_unlock(&s->inference_mu);
     trace_cache_diag cache_diag = {0};
-    trace_cache_capture(&cache_diag, ds4_session_tokens(slot->session),
+    trace_cache_capture(&cache_diag, slot->live_paused ? NULL : ds4_session_tokens(slot->session),
                         &j->req.prompt, old_pos, common);
     ds4_tokens effective_prompt = {0};
     const ds4_tokens *prompt_for_sync = &j->req.prompt;
@@ -14224,6 +14429,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         }
     }
 
+    decode_turn turn = {0};
+    bool turn_error = false;
     bool dsml_recovery_attempted = false;
     int recovery_completion = 0;
     int thinking_tokens = 0;
@@ -14260,7 +14467,7 @@ decode_again:
     const char *stop_detail = max_tokens == room ? "context limit" : "output limit";
     int stop_token = -1;
     trace_event(s, trace_id, "prefill done; decode_max=%d ctx_room=%d", max_tokens, room);
-    const double decode_t0 = now_sec();
+    double decode_t0 = now_sec();
     double last_decode_log_t = decode_t0;
     int last_decode_log_completion = 0;
     thinking_state thinking = thinking_state_from_prompt(&j->req);
@@ -14318,6 +14525,15 @@ decode_again:
             break;
         }
 
+        if (s->parallel_turn_tokens && s->turn_pending && !multimodal && !turn.failed &&
+            !forcing_thinking_close &&
+            recovery_completion + completion - turn.start >= s->parallel_turn_tokens &&
+            !turn_yield(s, slot, j, &turn, recovery_completion + completion,
+                        &decode_t0, &last_decode_log_t)) {
+            turn_error = true;
+            break;
+        }
+
         int toks[17];
         int ntok = 0;
         const int block_start = ds4_session_pos(slot->session);
@@ -14325,6 +14541,7 @@ decode_again:
             ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL)
         {
+            double step_start = turn.first_step ? now_sec() : 0;
             if (j->req.ignore_eos) {
                 ntok = ds4_session_eval_speculative_argmax_ignoring_eos(
                     slot->session, token, max_tokens - completion,
@@ -14338,6 +14555,7 @@ decode_again:
                     toks, (int)(sizeof(toks) / sizeof(toks[0])),
                     err, sizeof(err));
             }
+            if (turn.first_step) turn_resumed(&turn, now_sec() - step_start);
             if (ntok < 0) {
                 finish = "error";
                 break;
@@ -14623,9 +14841,26 @@ decode_again:
     }
     server_generation_leave(s);
 
-    if (job_cancelled(j)) {
-        request_live_state_clear(s, slot);
-        trace_event(s, trace_id, "cancelled during generation after %d tokens", completion);
+    if (turn_error || job_cancelled(j)) {
+        if (!turn_error) request_live_state_clear(s, slot);
+        if (job_cancelled(j)) {
+            trace_event(s, trace_id, "cancelled during generation after %d tokens", completion);
+        } else {
+            const char *msg = j->turn_abandoned ? "shutdown requested" :
+                                                  "the paused answer could not be restored";
+            trace_event(s, trace_id, "%s", msg);
+            char flags[80];
+            log_flags(flags, sizeof(flags), responses_protocol, j->req.has_tools,
+                      thinking.inside, saw_tool_start, saw_tool_end);
+            server_log(DS4_LOG_GENERATION,
+                       "ds4-server: %s ctx=%s gen=%d%s%s finish=error error=\"%s\" %.3fs",
+                       j->req.kind == REQ_CHAT ? "chat" : "completion", ctx_span,
+                       recovery_completion + completion, flags[0] ? " " : "", flags,
+                       msg, now_sec() - t0);
+            bool sent = j->req.stream ? sse_error_event(j->fd, &j->req, msg) :
+                                        http_error(j->fd, s->enable_cors, 500, msg);
+            if (!sent) job_mark_cancelled(j);
+        }
         ds4_tokens_free(&thinking_close);
         anthropic_stream_free(&anthropic_live);
         openai_stream_free(&openai_live);
@@ -15118,6 +15353,7 @@ static void generate_job(server *s, server_slot *slot, job *j) {
 
     ds4_session_set_cancel(slot->session, job_cancelled, j);
     if (!job_cancelled(j)) generate_job_inner(s, slot, j);
+    if (j->turn_abandoned) return;
     ds4_session_set_cancel(slot->session, NULL, NULL);
 
     pthread_mutex_lock(&s->model_mu);
@@ -15280,9 +15516,10 @@ static bool enqueue(server *s, job *j) {
         pthread_mutex_unlock(&s->mu);
         return false;
     }
-    if (s->tail) s->tail->next = j; else s->head = j;
-    s->tail = j;
-    if (s->batched_mode) {
+    queue_append_locked(s, j);
+    if (s->parallel_turn_tokens) {
+        pthread_cond_broadcast(&s->cv);
+    } else if (s->batched_mode) {
         dispatch_jobs_locked(s);
         pthread_cond_broadcast(&s->cv);
     } else {
@@ -15294,16 +15531,20 @@ static bool enqueue(server *s, job *j) {
 
 static job *dequeue(server *s) {
     pthread_mutex_lock(&s->mu);
-    while (!s->head && !s->stopping) pthread_cond_wait(&s->cv, &s->mu);
-    if (!s->head) {
-        pthread_mutex_unlock(&s->mu);
-        return NULL;
+    while (!s->head || s->turn_busy || s->head->turn_parked) {
+        if (!s->head && s->stopping) {
+            pthread_mutex_unlock(&s->mu);
+            return NULL;
+        }
+        pthread_cond_wait(&s->cv, &s->mu);
     }
     job *j = s->head;
-    s->head = j->next;
-    if (!s->head) s->tail = NULL;
+    queue_remove_locked(s, j);
+    if (s->parallel_turn_tokens) {
+        s->turn_workers++;
+        s->turn_busy = true;
+    }
     pthread_mutex_unlock(&s->mu);
-    j->next = NULL;
     return j;
 }
 
@@ -15313,12 +15554,22 @@ static void *worker_main(void *arg) {
         job *j = dequeue(s);
         if (!j) break;
         generate_job(s, &s->slots[0], j);
+        bool abandoned = j->turn_abandoned;
         job_complete(j);
         /* Mirror slot_worker_main: the checkpoint may have changed in any way
          * during the job, and the memory-text probe tier plus the staleness
          * tiers read the slot's rendered-text cache and activity stamp. */
-        slot_refresh_live_text(s, &s->slots[0]);
-        s->slots[0].last_used = time(NULL);
+        if (!abandoned) {
+            slot_refresh_live_text(s, &s->slots[0]);
+            s->slots[0].last_used = time(NULL);
+        }
+        if (s->parallel_turn_tokens) {
+            pthread_mutex_lock(&s->mu);
+            if (!abandoned) s->turn_busy = false;
+            s->turn_workers--;
+            pthread_cond_broadcast(&s->cv);
+            pthread_mutex_unlock(&s->mu);
+        }
     }
     return NULL;
 }
@@ -15649,18 +15900,8 @@ static bool client_socket_disconnected(int fd) {
 static void server_cancel_job(server *s, job *j) {
     job_mark_cancelled(j);
 
-    bool detached = false;
     pthread_mutex_lock(&s->mu);
-    job *prev = NULL;
-    for (job *it = s->head; it; prev = it, it = it->next) {
-        if (it != j) continue;
-        if (prev) prev->next = it->next;
-        else s->head = it->next;
-        if (s->tail == it) s->tail = prev;
-        it->next = NULL;
-        detached = true;
-        break;
-    }
+    bool detached = !j->turn_parked && queue_remove_locked(s, j);
     if (!detached && s->batched_mode) {
         for (int i = 0; i < s->slot_count; i++) {
             server_slot *slot = &s->slots[i];
@@ -15867,6 +16108,7 @@ typedef struct {
     kv_cache_options kv_cache;
     bool kv_cache_reject_different_quant;
     int kv_ram_sessions;
+    int parallel_turn_tokens;
     bool disable_exact_dsml_tool_replay;
     int tool_memory_max_ids;
     bool enable_cors;
@@ -16151,6 +16393,8 @@ static server_config parse_options(int argc, char **argv) {
             c.kv_cache_reject_different_quant = true;
         } else if (!strcmp(arg, "--kv-ram-sessions")) {
             c.kv_ram_sessions = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--parallel-turn-tokens")) {
+            c.parallel_turn_tokens = parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--disable-exact-dsml-tool-replay")) {
             c.disable_exact_dsml_tool_replay = true;
         } else if (!strcmp(arg, "--tool-memory-max-ids")) {
@@ -16240,6 +16484,11 @@ static server_config parse_options(int argc, char **argv) {
             exit(2);
         }
     }
+    if (c.parallel_turn_tokens && (!c.kv_disk_dir || c.kv_ram_sessions < 2 || c.batched_sessions)) {
+        server_log(DS4_LOG_DEFAULT,
+                   "ds4-server: --parallel-turn-tokens requires --kv-disk-dir and --kv-ram-sessions >= 2 without --batched-session");
+        exit(2);
+    }
     if (c.kv_cache.cold_max_tokens > 0 &&
         c.kv_cache.cold_max_tokens < c.kv_cache.min_tokens)
     {
@@ -16280,7 +16529,6 @@ static server_config parse_options(int argc, char **argv) {
     return c;
 }
 
-#ifndef DS4_SERVER_TEST
 static void server_request_worker_stop(server *s) {
     pthread_mutex_lock(&s->mu);
     s->stopping = true;
@@ -16289,6 +16537,25 @@ static void server_request_worker_stop(server *s) {
     pthread_mutex_unlock(&s->mu);
 }
 
+static void server_join_workers(server *s, int count) {
+    for (int i = 0; i < count; i++) pthread_join(s->slot_threads[i], NULL);
+}
+
+static int server_start_workers(server *s) {
+    int count = s->parallel_turn_tokens ? s->kv.ram_count : 1;
+    s->slot_threads = xmalloc((size_t)count * sizeof(*s->slot_threads));
+    for (int i = 0; i < count; i++) {
+        if (pthread_create(&s->slot_threads[i], NULL, worker_main, s) != 0) {
+            server_log(DS4_LOG_DEFAULT, "ds4-server: failed to start worker");
+            server_request_worker_stop(s);
+            server_join_workers(s, i);
+            return 0;
+        }
+    }
+    return count;
+}
+
+#ifndef DS4_SERVER_TEST
 static void server_request_decode_stop(server *s) {
     if (!s->batched_mode) return;
     pthread_mutex_lock(&s->model_mu);
@@ -16402,6 +16669,7 @@ int main(int argc, char **argv) {
     s.ctx_size = cfg.ctx_size;
     s.slot_count = slot_count;
     s.batched_mode = cfg.batched_sessions > 0;
+    s.parallel_turn_tokens = cfg.parallel_turn_tokens;
     s.qwen4_batch_mtp = cfg.engine.backend == DS4_BACKEND_METAL &&
                        ds4_engine_is_qwen4(engine) && ds4_engine_mtp_draft_tokens(engine) > 1;
     s.mixed_prefill_quantum = cfg.mixed_prefill_quantum;
@@ -16450,6 +16718,11 @@ int main(int argc, char **argv) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
     }
+    if (s.parallel_turn_tokens && !s.kv.enabled) {
+        server_log(DS4_LOG_DEFAULT, "ds4-server: --parallel-turn-tokens requires an enabled KV store");
+        server_close_resources(&s);
+        return 1;
+    }
     if (!kv_cache_ram_start(&s, cfg.kv_ram_sessions)) {
         server_close_resources(&s);
         return 1;
@@ -16482,7 +16755,6 @@ int main(int argc, char **argv) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: tracing session to %s", cfg.trace_path);
     }
 
-    pthread_t worker = (pthread_t){0};
     int slot_threads_started = 0;
     bool decode_thread_started = false;
     if (s.batched_mode) {
@@ -16509,8 +16781,7 @@ int main(int argc, char **argv) {
             }
             slot_threads_started++;
         }
-    } else if (pthread_create(&worker, NULL, worker_main, &s) != 0) {
-        server_log(DS4_LOG_DEFAULT, "ds4-server: failed to start worker");
+    } else if (!(slot_threads_started = server_start_workers(&s))) {
         server_close_resources(&s);
         return 1;
     }
@@ -16519,14 +16790,10 @@ int main(int argc, char **argv) {
     if (lfd < 0) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: failed to listen on %s:%d: %s", cfg.host, cfg.port, strerror(errno));
         server_request_worker_stop(&s);
+        server_join_workers(&s, slot_threads_started);
         if (s.batched_mode) {
-            for (int i = 0; i < slot_threads_started; i++) {
-                pthread_join(s.slot_threads[i], NULL);
-            }
             server_request_decode_stop(&s);
             if (decode_thread_started) pthread_join(s.decode_thread, NULL);
-        } else {
-            pthread_join(worker, NULL);
         }
         server_close_resources(&s);
         return 1;
@@ -16573,14 +16840,10 @@ int main(int argc, char **argv) {
 
     server_log(DS4_LOG_DEFAULT, "ds4-server: shutdown requested, draining requests");
     server_request_worker_stop(&s);
+    server_join_workers(&s, slot_threads_started);
     if (s.batched_mode) {
-        for (int i = 0; i < slot_threads_started; i++) {
-            pthread_join(s.slot_threads[i], NULL);
-        }
         server_request_decode_stop(&s);
         if (decode_thread_started) pthread_join(s.decode_thread, NULL);
-    } else {
-        pthread_join(worker, NULL);
     }
     pthread_mutex_lock(&s.mu);
     while (s.clients > 0) pthread_cond_wait(&s.clients_cv, &s.mu);
@@ -16589,6 +16852,7 @@ int main(int argc, char **argv) {
 
     for (int i = 0; s.kv.enabled && i < s.slot_count; i++) {
         server_slot *slot = &s.slots[i];
+        if (slot->live_paused) continue;
         const ds4_tokens *tokens = ds4_session_tokens(slot->session);
         if (!tokens || tokens->len < s.kv.opt.min_tokens) continue;
         server_log(DS4_LOG_KVCACHE,
@@ -16600,6 +16864,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 #else
+#include "renza_common.h"
 
 static int test_failures = 0;
 
@@ -24243,6 +24508,639 @@ static void test_kv_ram_failed_prefill_discards_copy(ds4_engine *e) {
     kv_ram_test_close(&s, &slot, dir);
 }
 
+/* The real worker, shim, snapshot store and writer. Only generation is
+ * synthetic: each sampled token is its predecessor plus one. The first prompt id
+ * identifies the conversation. Record reads in lower case, writes in upper
+ * case; stop inside a chosen step until the test has submitted another job
+ * or disconnected a client. */
+static struct {
+    char order[128];
+    size_t count;
+    int window;
+    ds4_tokens wrap;
+    bool synced;
+    bool fail_capture;
+    bool fail_install;
+    int captures;
+    int installs;
+    const char *block_at;
+    bool blocked;
+    bool released;
+} turn_fake;
+
+static pthread_mutex_t turn_test_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t turn_test_cv = PTHREAD_COND_INITIALIZER;
+
+enum { TURN_TEST_PROMPT = 4, TURN_TEST_FIRST = 32, TURN_TEST_SPACING = 10 };
+
+static void turn_test_record(char step) {
+    bool room = turn_fake.count + 1 < sizeof(turn_fake.order);
+    TEST_ASSERT(room);
+    if (room) turn_fake.order[turn_fake.count++] = step;
+}
+
+int __wrap_renza_engine_spec(const renza_engine *e) {
+    (void)e;
+    return 2; /* Draft even when the window accepts just one token. */
+}
+
+int __wrap_renza_session_sync_multimodal(renza_session *s, const renza_tokens *prompt,
+                                         const renza_vision_span *images, size_t count,
+                                         char *err, size_t errlen) {
+    (void)err;
+    (void)errlen;
+    s->ctx = 256;
+    renza_session_book_assign(s, prompt->v, prompt->len, images, count);
+    s->checkpoint_valid = true;
+    turn_fake.synced = true;
+    int id = (prompt->v[0] - TURN_TEST_FIRST) / TURN_TEST_SPACING;
+    turn_test_record('a' + id);
+    return RENZA_OK;
+}
+
+int __wrap_renza_session_decode(renza_session *s, int token, const renza_sampling *sampling,
+                                int budget, int *out, int cap, char *err, size_t errlen) {
+    int id = (s->tokens.v[0] - TURN_TEST_FIRST) / TURN_TEST_SPACING;
+    int last = s->tokens.v[s->tokens.len - 1];
+    job *j = s->cancel_ud;
+    int expected = last + 1;
+    if (j && j->req.thinking_budget_tokens) {
+        int pos = s->tokens.len - j->req.prompt.len - j->req.thinking_budget_tokens;
+        if (pos >= 0 && pos < turn_fake.wrap.len) expected = turn_fake.wrap.v[pos];
+    }
+    if (!s->checkpoint_valid || !j || !s->cancel || j->req.seed != sampling->seed ||
+        sampling->seed != (uint64_t)('A' + id) ||
+        (token < 0 ? !turn_fake.synced : token != expected)) {
+        renza_set_err(err, errlen, "wrong history, next token, seed or callback");
+        return RENZA_ERROR;
+    }
+    turn_fake.synced = false;
+    int n = budget < cap ? budget : cap;
+    if (n > turn_fake.window) n = turn_fake.window;
+    if (token >= 0) {
+        last = token;
+        renza_tokens_push(&s->tokens, token);
+    }
+    for (int i = 0; i < n; i++) {
+        out[i] = ++last;
+        if (i + 1 < n) renza_tokens_push(&s->tokens, last);
+        if (token >= 0) turn_test_record('A' + id);
+    }
+    if (turn_fake.block_at && !strcmp(turn_fake.order, turn_fake.block_at)) {
+        pthread_mutex_lock(&turn_test_mu);
+        turn_fake.blocked = true;
+        pthread_cond_signal(&turn_test_cv);
+        while (!turn_fake.released) pthread_cond_wait(&turn_test_cv, &turn_test_mu);
+        pthread_mutex_unlock(&turn_test_mu);
+    }
+    return n;
+}
+
+int __real_renza_session_capture(renza_session *, renza_snapshot **, char *, size_t);
+int __real_renza_session_install(renza_session *, const renza_snapshot *, char *, size_t);
+
+int __wrap_renza_session_capture(renza_session *s, renza_snapshot **snap, char *err, size_t len) {
+    if (++turn_fake.captures == 1 && turn_fake.fail_capture) {
+        renza_set_err(err, len, "test capture failure");
+        return RENZA_ERROR;
+    }
+    return __real_renza_session_capture(s, snap, err, len);
+}
+
+int __wrap_renza_session_install(renza_session *s, const renza_snapshot *snap, char *err, size_t len) {
+    turn_fake.synced = false;
+    if (++turn_fake.installs == 1 && turn_fake.fail_install) {
+        renza_session_invalidate(s);
+        renza_set_err(err, len, "test install failure");
+        return RENZA_ERROR;
+    }
+    return __real_renza_session_install(s, snap, err, len);
+}
+
+static void turn_test_wait_step(void) {
+    pthread_mutex_lock(&turn_test_mu);
+    while (!turn_fake.blocked) pthread_cond_wait(&turn_test_cv, &turn_test_mu);
+    pthread_mutex_unlock(&turn_test_mu);
+}
+
+static void turn_test_release_step(void) {
+    pthread_mutex_lock(&turn_test_mu);
+    turn_fake.released = true;
+    pthread_cond_signal(&turn_test_cv);
+    pthread_mutex_unlock(&turn_test_mu);
+}
+
+typedef struct {
+    job j;
+    int peer;
+    int cached;
+} turn_client;
+
+static request *turn_test_request(turn_client *c, char name, int answer) {
+    test_cancel_job_init(&c->j);
+    int pair[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    c->j.fd = pair[0];
+    c->peer = pair[1];
+    request *r = &c->j.req;
+    request_init(r, REQ_CHAT, answer);
+    r->model_syntax = SERVER_MODEL_SYNTAX_QWEN;
+    r->think_mode = DS4_THINK_NONE;
+    r->seed = name;
+    return r;
+}
+
+static void turn_test_submit(server *s, turn_client *c, char name, int prompt, int answer) {
+    request *r = turn_test_request(c, name, answer);
+    for (int i = 0; i < prompt; i++) {
+        ds4_tokens_push(&r->prompt, TURN_TEST_FIRST + (name - 'A') * TURN_TEST_SPACING + i);
+    }
+    r->prompt_text = render_tokens_text(s->engine, &r->prompt, NULL);
+    TEST_ASSERT(enqueue(s, &c->j));
+}
+
+static char *turn_test_reply(turn_client *c) {
+    job *j = &c->j;
+    pthread_mutex_lock(&j->mu);
+    while (!j->done) pthread_cond_wait(&j->cv, &j->mu);
+    pthread_mutex_unlock(&j->mu);
+    close(j->fd);
+    char *reply = read_socket_text(c->peer);
+    close(c->peer);
+    c->cached = j->req.cache_read_tokens;
+    request_free(&j->req);
+    test_cancel_job_destroy(j);
+    return reply;
+}
+
+static void turn_test_ok(turn_client *c) {
+    char *reply = turn_test_reply(c);
+    TEST_ASSERT(strstr(reply, "\"finish_reason\":\"length\"") != NULL);
+    free(reply);
+}
+
+static void turn_test_start(server *s) {
+    int workers = server_start_workers(s);
+    TEST_ASSERT(workers == (s->parallel_turn_tokens ? s->kv.ram_count : 1));
+}
+
+static void turn_test_stop(server *s, const char *order) {
+    if (!s->stopping) server_request_worker_stop(s);
+    server_join_workers(s, s->parallel_turn_tokens ? s->kv.ram_count : 1);
+    kv_cache_ram_stop(s);
+    TEST_ASSERT(!strcmp(turn_fake.order, order));
+    TEST_ASSERT(!s->head && !s->tail && !s->turn_pending);
+    TEST_ASSERT(!s->turn_busy && !s->turn_workers);
+    for (int i = 0; i < s->kv.ram_count; i++) TEST_ASSERT(!s->kv.ram[i].held);
+}
+
+static char *turn_test_run_sessions(ds4_engine *e, int n, int sessions,
+                                    void (*fn)(server *, server_slot *)) {
+    char dir[] = "/tmp/ds4-turn-test.XXXXXX";
+    server s;
+    server_slot slot;
+    kv_ram_test_open(&s, &slot, e, dir, sessions);
+    TEST_ASSERT(s.kv.ram_count == sessions);
+    ds4_session_invalidate(slot.session);
+    s.kv.opt.cold_max_tokens = 0;
+    s.parallel_turn_tokens = n;
+    s.slots = &slot;
+    s.slot_count = 1;
+    pthread_mutex_init(&s.mu, NULL);
+    pthread_cond_init(&s.cv, NULL);
+    pthread_mutex_init(&s.model_mu, NULL);
+    pthread_cond_init(&s.model_cv, NULL);
+    pthread_mutex_init(&s.trace_mu, NULL);
+    memset(&turn_fake, 0, sizeof(turn_fake));
+    turn_fake.window = 1;
+    char *log = kv_ram_test_logged(fn, &s, &slot);
+    free(s.slot_threads);
+    pthread_mutex_destroy(&s.trace_mu);
+    pthread_cond_destroy(&s.model_cv);
+    pthread_mutex_destroy(&s.model_mu);
+    pthread_cond_destroy(&s.cv);
+    pthread_mutex_destroy(&s.mu);
+    turn_free_state(&slot);
+    kv_ram_test_close(&s, &slot, dir);
+    return log;
+}
+
+static char *turn_test_run(ds4_engine *e, int n, void (*fn)(server *, server_slot *)) {
+    return turn_test_run_sessions(e, n, KV_RAM_TEST_SESSIONS, fn);
+}
+
+static void test_turn_pair(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a, b;
+    turn_fake.window = 2;
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 9);
+    turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 9);
+    turn_test_start(s);
+    char *both_a = turn_test_reply(&a);
+    char *both_b = turn_test_reply(&b);
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 9);
+    char *alone_a = turn_test_reply(&a);
+    turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 9);
+    char *alone_b = turn_test_reply(&b);
+    turn_test_stop(s, "aAAAAbBBBBAAAABBBBABaAAAAAAAAAbBBBBBBBBB");
+    const char *content = "\"content\":";
+    TEST_ASSERT(strstr(both_a, content) && strstr(alone_a, content) &&
+                !strcmp(strstr(both_a, content), strstr(alone_a, content)));
+    TEST_ASSERT(strstr(both_b, content) && strstr(alone_b, content) &&
+                !strcmp(strstr(both_b, content), strstr(alone_b, content)));
+    free(both_a);
+    free(both_b);
+    free(alone_a);
+    free(alone_b);
+}
+
+static void test_turn_arrival(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a, b, c;
+    turn_fake.block_at = "aAAAbB";
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 6);
+    turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 4);
+    turn_test_start(s);
+    turn_test_wait_step();
+    /* A is already parked. C must follow A but precede B's next turn. */
+    turn_test_submit(s, &c, 'C', TURN_TEST_PROMPT, 4);
+    turn_test_release_step();
+    turn_test_ok(&a);
+    turn_test_ok(&b);
+    turn_test_ok(&c);
+    turn_test_stop(s, "aAAAbBBBAAAcCCCBC");
+}
+
+static void test_turn_past_limit(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a, b;
+    turn_fake.block_at = "aAAAAA";
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 7);
+    turn_test_start(s);
+    turn_test_wait_step();
+    turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 1);
+    turn_test_release_step();
+    turn_test_ok(&a);
+    turn_test_ok(&b);
+    turn_test_stop(s, "aAAAAAbBAA");
+}
+
+static void test_turn_thinking_wrap(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a, b;
+    ds4_tokenize_rendered_chat(s->engine, RENZA_THINKING_WRAP_UP, &turn_fake.wrap);
+    const int budget = 2;
+    const int written = budget + turn_fake.wrap.len;
+    TEST_ASSERT(written > s->parallel_turn_tokens);
+    request *r = turn_test_request(&a, 'A', written + 1);
+    r->think_mode = DS4_THINK_HIGH;
+    r->thinking_budget_tokens = budget;
+    r->prompt_text = xstrdup("A<think>D");
+    ds4_tokenize_rendered_chat(s->engine, r->prompt_text, &r->prompt);
+    TEST_ASSERT(enqueue(s, &a.j));
+    turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 1);
+    turn_test_start(s);
+    turn_test_ok(&a);
+    turn_test_ok(&b);
+    buf order = {0};
+    buf_putc(&order, 'a');
+    for (int i = 0; i < written; i++) buf_putc(&order, 'A');
+    buf_puts(&order, "bBA");
+    turn_test_stop(s, order.ptr);
+    buf_free(&order);
+    ds4_tokens_free(&turn_fake.wrap);
+}
+
+static void test_turn_alone(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a;
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 9);
+    turn_test_start(s);
+    turn_test_ok(&a);
+    turn_test_stop(s, "aAAAAAAAAA");
+    TEST_ASSERT(!turn_fake.captures && !turn_fake.installs);
+}
+
+/* Hold B in its first step with A parked and C still unowned. C's arrival
+ * before or after A's pause determines which job is at the head. */
+static void turn_test_mixed_queue(server *s, turn_client *a, turn_client *b, turn_client *c,
+                                  int b_tokens, bool parked_first) {
+    turn_fake.block_at = "aAAbB";
+    turn_test_submit(s, a, 'A', TURN_TEST_PROMPT, 5);
+    turn_test_submit(s, b, 'B', TURN_TEST_PROMPT, b_tokens);
+    if (!parked_first) turn_test_submit(s, c, 'C', TURN_TEST_PROMPT, 1);
+    turn_test_start(s);
+    turn_test_wait_step();
+    if (parked_first) turn_test_submit(s, c, 'C', TURN_TEST_PROMPT, 1);
+    pthread_mutex_lock(&s->mu);
+    TEST_ASSERT(s->turn_busy && s->turn_workers == 2);
+    TEST_ASSERT(a->j.turn_parked && !c->j.turn_parked);
+    job *first = parked_first ? &a->j : &c->j;
+    job *last = parked_first ? &c->j : &a->j;
+    TEST_ASSERT(s->head == first && first->next == last && s->tail == last);
+    pthread_mutex_unlock(&s->mu);
+}
+
+static void test_turn_two_workers(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a, b, c;
+    turn_test_mixed_queue(s, &a, &b, &c, 5, false);
+    turn_test_release_step();
+    turn_test_ok(&a);
+    turn_test_ok(&b);
+    turn_test_ok(&c);
+    /* Both parked answers pass C until A finishes and frees a worker. */
+    turn_test_stop(s, "aAAbBBAABBAcCB");
+}
+
+static void test_turn_fourth_queued(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a, b, c, d;
+    turn_fake.block_at = "aAAbBBcC";
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 4);
+    turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 4);
+    turn_test_submit(s, &c, 'C', TURN_TEST_PROMPT, 4);
+    turn_test_submit(s, &d, 'D', TURN_TEST_PROMPT, 1);
+    turn_test_start(s);
+    turn_test_wait_step();
+    pthread_mutex_lock(&s->mu);
+    TEST_ASSERT(s->turn_workers == KV_RAM_TEST_SESSIONS && s->turn_busy);
+    TEST_ASSERT(s->head == &d.j && !d.j.turn_parked && d.j.next == &a.j);
+    TEST_ASSERT(a.j.turn_parked && a.j.next == &b.j && b.j.turn_parked && s->tail == &b.j);
+    pthread_mutex_unlock(&s->mu);
+    turn_test_release_step();
+    turn_test_ok(&a);
+    turn_test_ok(&b);
+    turn_test_ok(&c);
+    turn_test_ok(&d);
+    /* D arrived before the pauses, so it gets the first freed place. */
+    turn_test_stop(s, "aAAbBBcCCAAdDBBCC");
+}
+
+static void test_turn_pause_failure(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a, b;
+    turn_fake.fail_capture = true;
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 7);
+    turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 4);
+    turn_test_start(s);
+    turn_test_ok(&a);
+    turn_test_ok(&b);
+    turn_test_stop(s, "aAAAAAAAbBBBB");
+    TEST_ASSERT(turn_fake.captures == 2 && !turn_fake.installs); /* pause, evict */
+}
+
+static void test_turn_resume_failure(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a, b;
+    turn_fake.fail_install = true;
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 5);
+    turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 5);
+    turn_test_start(s);
+    char *reply = turn_test_reply(&a);
+    TEST_ASSERT(strstr(reply, "500") && strstr(reply, "the paused answer could not be restored"));
+    free(reply);
+    turn_test_ok(&b);
+    turn_test_stop(s, "aAAbBBBBB");
+    TEST_ASSERT(turn_fake.installs == 2);
+}
+
+static void turn_test_disconnect(server *s, turn_client *c) {
+    TEST_ASSERT(shutdown(c->peer, SHUT_WR) == 0);
+    wait_for_job_or_disconnect(s, &c->j);
+    TEST_ASSERT(job_cancelled(&c->j));
+    free(turn_test_reply(c));
+}
+
+static void test_turn_cancel_parked(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a, b;
+    turn_fake.block_at = "aAAbB";
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 5);
+    a.j.req.stream = true;
+    turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 5);
+    turn_test_start(s);
+    turn_test_wait_step();
+    turn_test_disconnect(s, &a);
+    TEST_ASSERT(a.j.turn_abandoned);
+    turn_test_release_step();
+    turn_test_ok(&b);
+    turn_test_stop(s, "aAAbBBBBB");
+    TEST_ASSERT(!turn_fake.installs);
+}
+
+static void test_turn_cancel_parked_head(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a, b, c;
+    turn_test_mixed_queue(s, &a, &b, &c, 3, true);
+    turn_test_disconnect(s, &a);
+    pthread_mutex_lock(&s->mu);
+    TEST_ASSERT(a.j.turn_abandoned && s->head == &c.j && s->tail == &c.j && s->turn_pending);
+    pthread_mutex_unlock(&s->mu);
+    turn_test_release_step();
+    /* A free worker must answer C while B waits for its last step. */
+    turn_test_ok(&c);
+    turn_test_ok(&b);
+    turn_test_stop(s, "aAAbBBcCB");
+}
+
+static void test_turn_cancel_queued(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a, b;
+    turn_fake.block_at = "aA";
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 5);
+    turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 5);
+    turn_test_start(s);
+    turn_test_wait_step();
+    pthread_mutex_lock(&s->mu);
+    TEST_ASSERT(s->turn_workers == 1 && s->head == &b.j && !b.j.turn_parked);
+    pthread_mutex_unlock(&s->mu);
+    turn_test_disconnect(s, &b);
+    TEST_ASSERT(!b.j.turn_abandoned);
+    turn_test_release_step();
+    turn_test_ok(&a);
+    turn_test_stop(s, "aAAAAA");
+    TEST_ASSERT(!turn_fake.captures);
+}
+
+static void test_turn_shutdown_parked(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a, b;
+    turn_fake.block_at = "aAAbB";
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 5);
+    turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 1);
+    turn_test_start(s);
+    turn_test_wait_step();
+    server_request_worker_stop(s);
+    char *reply = turn_test_reply(&a);
+    TEST_ASSERT(a.j.turn_abandoned && strstr(reply, "shutdown requested"));
+    free(reply);
+    turn_test_release_step();
+    turn_test_ok(&b);
+    turn_test_stop(s, "aAAbB");
+    TEST_ASSERT(!turn_fake.installs);
+}
+
+static void test_turn_shutdown_queued(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a, b;
+    turn_fake.block_at = "aA";
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 1);
+    turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 1);
+    turn_test_start(s);
+    turn_test_wait_step();
+    server_request_worker_stop(s);
+    pthread_mutex_lock(&s->mu);
+    TEST_ASSERT(s->turn_workers == 1 && s->head == &b.j && !b.j.turn_parked);
+    pthread_mutex_unlock(&s->mu);
+    turn_test_release_step();
+    turn_test_ok(&a);
+    turn_test_ok(&b);
+    turn_test_stop(s, "aAbB");
+}
+
+static void turn_test_shutdown_mixed(server *s, bool parked_first) {
+    turn_client a, b, c;
+    turn_test_mixed_queue(s, &a, &b, &c, 1, parked_first);
+    server_request_worker_stop(s);
+    char *reply = turn_test_reply(&a);
+    TEST_ASSERT(a.j.turn_abandoned && strstr(reply, "shutdown requested"));
+    free(reply);
+    pthread_mutex_lock(&s->mu);
+    TEST_ASSERT(s->head == &c.j && s->tail == &c.j && !c.j.turn_parked);
+    pthread_mutex_unlock(&s->mu);
+    turn_test_release_step();
+    turn_test_ok(&b);
+    turn_test_ok(&c);
+    turn_test_stop(s, "aAAbBcC");
+    TEST_ASSERT(!turn_fake.installs);
+}
+
+static void test_turn_shutdown_parked_first(server *s, server_slot *slot) {
+    (void)slot;
+    turn_test_shutdown_mixed(s, true);
+}
+
+static void test_turn_shutdown_queued_first(server *s, server_slot *slot) {
+    (void)slot;
+    turn_test_shutdown_mixed(s, false);
+}
+
+static void test_turn_paused_not_live(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a, overlap;
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 5);
+    /* Exactly extends the prompt and the two tokens at A's first pause. */
+    turn_test_submit(s, &overlap, 'A', TURN_TEST_PROMPT + 3, 1);
+    turn_test_start(s);
+    turn_test_ok(&a);
+    turn_test_ok(&overlap);
+    turn_test_stop(s, "aAAaAAAA");
+    TEST_ASSERT(overlap.cached == 0);
+    TEST_ASSERT(turn_fake.captures == 2); /* A's pause, overlap's departure */
+}
+
+static uint64_t turn_test_saved(server *s, const char *text, uint32_t tokens) {
+    char sha[41];
+    sha1_bytes_hex(text, strlen(text), sha);
+    char *path = ds4_kvstore_path_for_sha(&s->kv, sha);
+    kv_entry file = {0};
+    TEST_ASSERT(ds4_kvstore_read_entry_file(path, sha, &file));
+    TEST_ASSERT(file.tokens == tokens);
+    ds4_kvstore_entry_free(&file);
+    free(path);
+    for (int i = 0; i < s->kv.ram_count; i++) {
+        ds4_kvstore_ram *copy = &s->kv.ram[i];
+        if (copy->text && !strcmp(copy->text, text)) {
+            TEST_ASSERT(!strcmp(copy->sha, sha) && copy->tokens == tokens);
+            return copy->id;
+        }
+    }
+    return 0;
+}
+
+static void test_turn_resume_departure(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a, b;
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 5);
+    turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 1);
+    turn_test_start(s);
+    turn_test_ok(&a);
+    turn_test_ok(&b);
+    turn_test_stop(s, "aAAbBAAA");
+    TEST_ASSERT(s->kv.ram_write_seq == 1);
+    TEST_ASSERT(turn_test_saved(s, "KLMNO", TURN_TEST_PROMPT + 1) != 0);
+}
+
+static void test_turn_live_departure(server *s, server_slot *slot) {
+    turn_client a, b, next, other;
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 5);
+    turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 1);
+    turn_test_start(s);
+    turn_test_ok(&a);
+    turn_test_ok(&b);
+    uint64_t id = slot->kv_ram_copy;
+    TEST_ASSERT(id != 0 && !slot->live_paused);
+    turn_test_submit(s, &next, 'A', TURN_TEST_PROMPT + 6, 2);
+    turn_test_ok(&next);
+    TEST_ASSERT(next.cached == TURN_TEST_PROMPT + 5);
+    TEST_ASSERT(slot->kv_ram_copy == id);
+    turn_test_submit(s, &other, 'C', TURN_TEST_PROMPT, 1);
+    turn_test_ok(&other);
+    turn_test_stop(s, "aAAbBAAAaAAcC");
+    TEST_ASSERT(turn_test_saved(s, "ABCDEFGHIJKL", TURN_TEST_PROMPT + 8) == id);
+}
+
+static void test_turn_off(server *s, server_slot *slot) {
+    (void)slot;
+    turn_client a, b;
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 5);
+    turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 5);
+    turn_test_start(s);
+    turn_test_ok(&a);
+    turn_test_ok(&b);
+    turn_test_stop(s, "aAAAAAbBBBBB");
+}
+
+static void turn_tests_run(ds4_engine *e) {
+    char *log = turn_test_run(e, 3, test_turn_pair);
+    TEST_ASSERT(strstr(log, "turn paused tokens=8 written=4 turn=4"));
+    TEST_ASSERT(strstr(log, "turn resumed tokens=8 waited=") && strstr(log, " ms first_step="));
+    free(log);
+    free(turn_test_run(e, 3, test_turn_arrival));
+    free(turn_test_run(e, 3, test_turn_past_limit));
+    /* N=3 becomes due inside the wrap; N=2 is due at its first token. */
+    for (int n = 3; n >= 2; n--) {
+        log = turn_test_run(e, n, test_turn_thinking_wrap);
+        TEST_ASSERT(strstr(log, "thinking budget reached (2 tokens)"));
+        free(log);
+    }
+    free(turn_test_run(e, 2, test_turn_alone));
+    free(turn_test_run_sessions(e, 2, 2, test_turn_two_workers));
+    free(turn_test_run(e, 2, test_turn_fourth_queued));
+    free(turn_test_run(e, 2, test_turn_pause_failure));
+    free(turn_test_run(e, 2, test_turn_resume_failure));
+    log = turn_test_run(e, 2, test_turn_cancel_parked);
+    TEST_ASSERT(strstr(log, "key=none reason=cancelled"));
+    free(log);
+    free(turn_test_run(e, 2, test_turn_cancel_parked_head));
+    free(turn_test_run(e, 2, test_turn_cancel_queued));
+    free(turn_test_run(e, 2, test_turn_shutdown_parked));
+    free(turn_test_run(e, 2, test_turn_shutdown_queued));
+    log = turn_test_run(e, 2, test_turn_shutdown_parked_first);
+    TEST_ASSERT(strstr(log, "key=none reason=shutdown"));
+    free(log);
+    log = turn_test_run(e, 2, test_turn_shutdown_queued_first);
+    TEST_ASSERT(strstr(log, "key=none reason=shutdown"));
+    free(log);
+    free(turn_test_run(e, 2, test_turn_resume_departure));
+    free(turn_test_run(e, 2, test_turn_paused_not_live));
+    free(turn_test_run(e, 2, test_turn_live_departure));
+    log = turn_test_run(e, 0, test_turn_off);
+    TEST_ASSERT(!strstr(log, "ds4-server: turn ") && !strstr(log, "kv cache ram paused"));
+    free(log);
+}
+
 static void kv_ram_tests_run(const char *gguf) {
     if (access(gguf, R_OK) != 0) {
         printf("ds4-server tests: SKIP: KV RAM tests, no native GGUF at '%s'\n", gguf);
@@ -24257,6 +25155,7 @@ static void kv_ram_tests_run(const char *gguf) {
     test_kv_ram_unavailable_takes_blocking_save(e);
     test_kv_ram_off_starts_no_writer(e);
     test_kv_ram_failed_prefill_discards_copy(e);
+    turn_tests_run(e);
     ds4_engine_close(e);
 }
 

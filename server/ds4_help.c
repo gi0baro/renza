@@ -376,6 +376,7 @@ static void print_kv_cache(FILE *fp, const help_colors *c) {
     opt(fp, c, "--kv-cache-boundary-align-tokens N", "Align cold boundary saves to this multiple. Default: 2048");
     opt(fp, c, "--kv-cache-reject-different-quant", "Reject checkpoints written with different routed-expert quantization.");
     opt(fp, c, "--kv-ram-sessions N", "Keep up to N switched-out conversations in RAM; write their files in the background. 0 disables. Default: 0");
+    opt(fp, c, "--parallel-turn-tokens N", "Switch waiting text conversations at the first decode step boundary after N tokens. Requires the KV store and --kv-ram-sessions >= 2. 0 disables. Default: 0");
     opt(fp, c, "--disable-exact-dsml-tool-replay", "Disable exact sampled DSML tool replay map.");
     opt(fp, c, "--tool-memory-max-ids N", "Exact tool-call IDs kept in RAM. Default: 100000");
     fputc('\n', fp);
