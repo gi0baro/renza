@@ -134,6 +134,16 @@ __device__ __forceinline__ float block_sum(float x, float *shared) {
     return result;
 }
 
+__device__ __forceinline__ float block_max(float x, float *shared) {
+    for (int d = 16; d; d >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, d));
+    if (!(threadIdx.x & 31)) shared[threadIdx.x / 32] = x;
+    __syncthreads();
+    float result = shared[0];
+    for (unsigned i = 1; i < blockDim.x / 32; i++) result = fmaxf(result, shared[i]);
+    __syncthreads();
+    return result;
+}
+
 /* Templates remove unused formats from each kernel. */
 template<unsigned TYPE>
 __device__ __forceinline__ float value(const char *row, unsigned i) {
@@ -316,24 +326,53 @@ __global__ void vis_qkv(float *q, float *k, float *v, const float *qkv, const fl
     for (unsigned i = tid; i < E; i += blockDim.x) v[off+i] = src[2*E+i] + bias[2*E+i];
 }
 
-__global__ void vis_attention(float *out, const float *q, const float *k, const float *v,
-        unsigned N, unsigned H, unsigned D) {
-    const unsigned row = blockIdx.x, h = blockIdx.y, lane = threadIdx.x, E = H*D;
-    const uint64_t qb = (uint64_t)row*E + h*D;
-    float query[3] = {}, acc[3] = {};
-    for (unsigned j = 0; j < 3; j++) if (lane+j*32 < D) query[j] = q[qb+lane+j*32];
-    float mx = -INFINITY, denom = 0;
-    for (unsigned p = 0; p < N; p++) {
-        const uint64_t kb = (uint64_t)p*E + h*D;
-        float score = 0;
-        for (unsigned j = 0; j < 3; j++) if (lane+j*32 < D) score += query[j]*k[kb+lane+j*32];
-        score = sum(score) * rsqrtf((float)D);
-        const float nm = fmaxf(mx, score), old = expf(mx-nm), prob = expf(score-nm);
-        denom = denom*old + prob;
-        for (unsigned j = 0; j < 3; j++) if (lane+j*32 < D) acc[j] = acc[j]*old + prob*v[kb+lane+j*32];
-        mx = nm;
+/* One query's scores (a column of N keys) to unnormalized weights; sums gets their total. */
+__global__ void vis_attention_weights(float *scores, float *sums, unsigned N) {
+    const unsigned tid = threadIdx.x;
+    float *column = scores + (uint64_t)blockIdx.x*N;
+    __shared__ float red[32];
+    float mx = -INFINITY;
+    for (unsigned p = tid; p < N; p += blockDim.x) mx = fmaxf(mx, column[p]);
+    mx = block_max(mx, red);
+    float total = 0;
+    for (unsigned p = tid; p < N; p += blockDim.x) total += column[p] = expf(column[p]-mx);
+    total = block_sum(total, red);
+    if (!tid) sums[blockIdx.x] = total;
+}
+
+__global__ void vis_attention_scale(float *out, const float *sums, unsigned N, unsigned H, unsigned D) {
+    const uint64_t i = (uint64_t)blockIdx.x*blockDim.x + threadIdx.x;
+    const unsigned E = H*D;
+    if (i < (uint64_t)N*E) out[i] /= sums[(i%E/D)*N + i/E];
+}
+
+/* Per head, with [N][E] rows read as E x N column-major so a head is D rows at lda E:
+ * scores = K^T Q / sqrt(D), softmax down each query's column, out = V scores.  The
+ * columns stay unnormalized and vis_attention_scale divides the output instead.  The
+ * scores take as many queries at a time as the scores buffer holds. */
+static int attention(float *out, const float *q, const float *k, const float *v,
+        const gpu_tensor *scores, float *sums, unsigned N, unsigned H, unsigned D) {
+    const unsigned E = H*D;
+    const unsigned tile = (unsigned)std::min<uint64_t>(N, scores->bytes/4/N);
+    if (!tile) return 0;
+    float *s = (float *)scores->ptr;
+    const float scale = 1/sqrtf((float)D), zero = 0, one = 1;
+    for (unsigned h = 0; h < H; h++) {
+        for (unsigned r = 0; r < N; r += tile) {
+            const unsigned n = std::min(tile, N-r);
+            const uint64_t at = (uint64_t)r*E + h*D;
+            if (!cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0),CUBLAS_OP_T,CUBLAS_OP_N,
+                    N,n,D,&scale,k+h*D,CUDA_R_32F,E,q+at,CUDA_R_32F,E,&zero,s,CUDA_R_32F,N,
+                    CUBLAS_COMPUTE_32F_PEDANTIC,CUBLAS_GEMM_DEFAULT), "Qwen vision attention scores")) return 0;
+            vis_attention_weights<<<n,256,0,cuda_decode_stream()>>>(s,sums+(uint64_t)h*N+r,N);
+            if (!launched()) return 0;
+            if (!cublas_ok(cublasGemmEx(cuda_cublas_for_tier(0),CUBLAS_OP_N,CUBLAS_OP_N,
+                    D,n,N,&one,v+h*D,CUDA_R_32F,E,s,CUDA_R_32F,N,&zero,out+at,CUDA_R_32F,E,
+                    CUBLAS_COMPUTE_32F_PEDANTIC,CUBLAS_GEMM_DEFAULT), "Qwen vision attention output")) return 0;
+        }
     }
-    for (unsigned j = 0; j < 3; j++) if (lane+j*32 < D) out[qb+lane+j*32] = acc[j]/denom;
+    vis_attention_scale<<<((uint64_t)N*E+255)/256,256,0,cuda_decode_stream()>>>(out,sums,N,H,D);
+    return launched();
 }
 
 __global__ void vis_add(float *x, const float *add, const float *bias, unsigned N, unsigned E, unsigned mode) {
@@ -454,8 +493,9 @@ static int vision_encode(float *out, const float *patches, const float *pos_embe
             const float *qb = wf(lw.qkv_b,3*E);
             if (!ok || !qb) { ok = false; break; }
             vis_qkv<<<N,256,0,cuda_decode_stream()>>>(ptr(q),ptr(k),ptr(v),ptr(qkv),qb,H,D,grid_w);
-            vis_attention<<<dim3(N,H),32,0,cuda_decode_stream()>>>(ptr(attn),ptr(q),ptr(k),ptr(v),N,H,D);
-            ok = launched() && mm(tmp,attn,lw.out_w,lw.out_type,N,E,E) && add(x,tmp,lw.out_b,N,E,2) &&
+            /* ffn and qkv are idle here: they hold the scores and the weight sums. */
+            ok = launched() && attention(ptr(attn),ptr(q),ptr(k),ptr(v),ffn,ptr(qkv),N,H,D) &&
+                 mm(tmp,attn,lw.out_w,lw.out_type,N,E,E) && add(x,tmp,lw.out_b,N,E,2) &&
                  norm(tmp,x,lw.ln2_w,lw.ln2_b) && mm(ffn,tmp,lw.up_w,lw.up_type,N,E,FF) &&
                  add(ffn,NULL,lw.up_b,N,FF,0) && mm(tmp,ffn,lw.down_w,lw.down_type,N,FF,E) &&
                  add(x,tmp,lw.down_b,N,E,2);
