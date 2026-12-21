@@ -10194,8 +10194,8 @@ struct server_slot {
     char decode_err[160];
 };
 
-#define SERVER_IMAGE_CACHE_ENTRIES 32
-#define SERVER_IMAGE_CACHE_BYTES (128u * 1024u * 1024u)
+#define SERVER_IMAGE_CACHE_ENTRIES 64
+#define SERVER_IMAGE_CACHE_BYTES (768u * 1024u * 1024u)
 
 typedef struct {
     uint8_t *encoded;
