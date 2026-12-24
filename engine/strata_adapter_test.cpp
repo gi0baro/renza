@@ -889,7 +889,7 @@ void test_deepseek_metadata() {
     opt.native_gguf = path;
     renza_engine* opened = nullptr;
     CHECK(renza_engine_open(&opened, &opt, err, sizeof err) == RENZA_ERROR && opened == nullptr);
-    CHECK(std::strcmp(err, "--pack is required") == 0);
+    CHECK(std::strcmp(err, "the DeepSeek model and native GGUF have different vocabulary sizes") == 0);
 
     renza_engine_text* text = renza_engine_text_open(path, err, sizeof err);
     CHECK(unlink(path) == 0);

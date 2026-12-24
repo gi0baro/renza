@@ -100,7 +100,7 @@ typedef enum {
 
 /* Flag names in the field comments are Strata's. */
 typedef struct {
-    const char *pack_dir;        /* --pack (required by Strata) */
+    const char *pack_dir;        /* --pack (required for Qwen, optional for DeepSeek V4.1) */
     const char *native_gguf;     /* --native: first shard (required; selects the engine and supplies text metadata) */
     const char *ple_gguf;        /* --ple-gguf */
     const char *expert_profile;  /* --expert-profile */
@@ -112,7 +112,7 @@ typedef struct {
     int max_context;             /* --max-context */
     const char *kv;              /* --kv: "fp16" or "int8" */
     int kv_resident;             /* --kv-resident */
-    const char *mmproj;          /* Qwen vision encoder model; non-NULL also enables --vision */
+    const char *mmproj;          /* Vision encoder file; enables --vision for Qwen, passed as --mmproj for DeepSeek V4.1 */
     int vram_reserve_mib;        /* --vram-reserve-mib */
     double pcie_frac;            /* --pcie-frac */
     int pool_workers;            /* --pool-workers */
@@ -152,12 +152,12 @@ int renza_engine_layer_count(const renza_engine *e);
 int renza_engine_prefill_chunk(const renza_engine *e);
 /* The most tokens one renza_session_decode can return; for logging. */
 int renza_engine_spec(const renza_engine *e);
-/* True when sessions accept image rows.  For Strata, mmproj or --vision in
+/* True when sessions accept image rows.  For Qwen, mmproj or --vision in
  * extra_args enables this, but renza_engine_vision_encode_memory also needs
  * the in-process encoder opened from the mmproj (RENZA_ERROR with --vision
- * alone).  DeepSeek V4.1 uses the tower in the pack unless disabled with
- * --vision off in extra_args; false when the pack has no tower or it did not
- * load. */
+ * alone).  DeepSeek V4.1 reads its tower from the mmproj file; false when
+ * the tower is absent, disabled with --vision off in extra_args or failed
+ * to load. */
 bool renza_engine_has_vision(const renza_engine *e);
 
 /* Pure helpers.  Allocation failure exits the process, as in ds4. */

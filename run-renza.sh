@@ -35,17 +35,18 @@ case $1 in
         fi
         ;;
     deepseek)
-        native=$RENZA_MODELS/deepseek41-flash-1017/DeepSeek-V4.1-Flash-1017-CoderPlus240-IQ2_XXS-00001-of-00004.gguf
-        export MAYA_DS4_DRAFT_VRAM=16 DS4_FLOW_COPY_DMA=1
+        model=$RENZA_MODELS/deepseek41-flash-1214
+        export DS4_STREAM=1 DS4_COPY_PIN=1 DS4_DSPARK_VRAM=0 DS4_DSPARK_HOT_EXP=8
         args=(
             -c 1000000
-            -m "$native"
-            --pack "$RENZA_DATA/deepseek41-flash-1017/pack"
+            -m "$model/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf"
+            --vision "$model/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"
             --prefill-chunk 8192
             --kv-disk-dir "$RENZA_KV_DIR" --kv-disk-space-mb 4096
             --kv-cache-cold-max-tokens 0
             --
-            --expert-profile "$RENZA_MODELS/deepseek41-flash-1017/magma/expert-profile-240.bin"
+            --engram "$model/engram"
+            --dspark-gguf "$model/dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf"
             --reserve-mib 390 --cpu-threads 6
         )
         ;;

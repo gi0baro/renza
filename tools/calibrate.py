@@ -13,10 +13,11 @@ or added if absent, the rest as given; the candidate's variables set in the serv
 environment inherited), waits for /v1/models, sends greedy streamed chat completions with thinking off, and stops the
 server before the next start. URL, port and API key come from the command's --host, --port and --api-key.
 
-The settings a chosen phase tunes are reset before its base measurement, so the old calibration is not the baseline.
---phase decode tunes decode speed, prefill the time to read prompts, both (the
-default) runs decode and then prefill on the decode result. The command's model GGUF selects the procedure by
-its general.architecture: deepseek41 runs DeepSeek's procedure; otherwise the Qwen procedure below applies.
+The command's model GGUF selects the procedure by its general.architecture: deepseek41 runs DeepSeek's procedure;
+otherwise the Qwen procedure below applies. --phase decode tunes decode speed, prefill the time to read prompts.
+For Qwen the settings a chosen phase tunes are reset before its base measurement, so the old calibration is not
+the baseline. --phase both (the default) runs decode and then prefill for Qwen, decode and then combined for
+DeepSeek, each second phase at the decode result.
 
 Qwen decode phase. Steps 1-4 each change one setting in isolation: every candidate is the command with no tuned setting
 plus that setting, against that command as measured in the first start (reused). A climb measures both neighbours of
@@ -89,58 +90,47 @@ not slower; every other pick needs more than MIN_GAIN. Failed picks are removed 
 Then a fresh start of the base and one of the confirmed set, back to back: any non-identical pick in the set asks
 for more than MIN_GAIN over the base; only identical picks ask for not slower. Otherwise the result is the base.
 
-DeepSeek uses the same workloads (always three decode warm-up rounds and three measured rounds), climbs,
-combination and confirmation. Any isolated gain enters the combination; > 3% is required only in confirmation.
-The command fixes DSpark's mode: --dspark none in the engine part means off, otherwise on. Run once per mode to
-compare them. With DSpark off neither draft VRAM variable is passed; with it on a missing cap is set to 0.
-DS4_FLOW_COPY_DMA is inherited unchanged, DS4_STREAM_FORCE is removed, and every start gets --verbose with the
+DeepSeek uses the same workloads (always three decode warm-up rounds and three measured rounds) and climb rules.
+The command has DSpark on, --cpu-threads 6 or 8 and the PCIe share on automatic. DS4_STREAM, DS4_COPY_PIN and
+DS4_DSPARK_VRAM are inherited unchanged, DS4_STREAM_FORCE is removed, and every start gets --verbose with the
 reserve unchanged. The chunk is a server flag, not an engine flag.
-  Decode: reset the decode knobs, set --prefill-chunk 16384, and measure that base. With DSpark on, first climb
-  MAYA_DS4_DRAFT_VRAM from 0 by 8 through 128. Then climb --prefill-chunk from 16384 by 4096, --suffix-draft from 3
-  over 0 and 3..16 (the engine raises 1 and 2 to 3), --cpu-threads from 6 by 1 against automatic, and --pcie-frac
-  from 0.35 by 0.05 against automatic. Each climb is isolated against that base, followed by combination and
-  confirmation. The tool reports the thread results; it does not prefer fewer threads at similar speed.
-  Prefill: use the command as given (or the decode result in both), with KV disk flags removed and the chunk reset
-  to 16384. Climb only the chunk on total prompt time, then combine and confirm. The server's `chat ctx=...
-  prompt done` lines supply prompt times and new token counts.
-  --step NAME with decode or prefill runs just the named climb (the flag without its leading --, or the variable
-  name), resetting only that setting in the given command and environment, without combination or confirmation.
-  A single prefill step removes the KV disk flags too, as every prefill start does.
-  --step threads-share with decode tunes --cpu-threads and --pcie-frac together, both reset, because the best share
-  depends on the CPU lane's speed. The thread count walks from 6 with the share automatic, and fewer threads at a
-  similar speed win: up while a count is more than FLAT_BAND faster than the count before it; if 7 is not, down
-  while a count is within FLAT_BAND of the speed at 6 (always against 6, so small losses do not add up). The base
-  start, at the engine's own count, only checks the walk: the report says so when it is more than FLAT_BAND faster
-  than the count the walk compared with (6, or the count it moved up to). Then --pcie-frac climbs from 0.35 by
-  0.05, against automatic, at the walk's count and at each higher count the walk measured within FLAT_BAND of it.
-  A last table gives threads against shares; the settings line is the walk's count with the fastest share measured
-  at it, unconfirmed.
+  Decode: measure the command and environment as given, then each step at the result so far. The winning start of
+  one step is the next step's base; there is no combination or confirmation. --step NAME with --phase decode runs
+  just that step against the given command (the flag without its leading --, or the variable name).
+  1. DS4_DSPARK_HOT_EXP from the given value (16 if unset) in steps of 8 within 0..128. Measure both neighbours,
+     then climb in the faster direction as for Qwen; keep the fastest.
+  2. --cpu-threads: one start at the other count. From 6, take 8 only if more than 3% (MIN_GAIN) faster; from 8,
+     take 6 if no more than 3% slower.
+  3. DS4_ENGRAM_CACHE_MB: 512 against unset, one start at the other setting. Keep 512 only if more than 3% faster.
+  Prefill: remove the KV disk flags, climb --prefill-chunk from 8192 by 4096 on total prompt time, then combine
+  and confirm as for Qwen. --step prefill-chunk runs just the climb. The server's `chat ctx=... prompt done` lines
+  supply prompt times and new token counts.
   --phase combined measures the chunk's effect on decode speed and on prompt time together: each start runs the
   decode workload, then the prefill one, on the given command with KV disk flags removed. Without --chunks it walks
-  around 16384 in steps of 4096: 16384 first, then outwards on each side while the last step on that side was more
-  than FLAT_BAND better than the best so far on either number (decode tok/s, total prompt time); a step that
-  improved neither ends that side. --center CHUNK starts it elsewhere and --floor CHUNK keeps it from going
-  below that chunk (defaults 16384 and the grid's 4096). With --chunks A B it walks from the smaller chunk to the
-  larger in steps of 4096, inclusive. The table marks all chunks within FLAT_BAND of both bests, without picking
-  one. In --phase both, when the phase chunks differ, the walk between them uses the confirmed decode settings other
-  than the chunk. The final settings include the chunk only if exactly one is marked; otherwise choose it from the
+  around 8192 in steps of 4096: 8192 first, then outwards on each side while the last step on that side was more
+  than FLAT_BAND better than the best so far on that side on either number (decode tok/s, inverse total prompt
+  time); a step that improved neither ends that side. --center CHUNK starts it elsewhere and --floor CHUNK keeps
+  it from going below that chunk (defaults 8192 and 4096). With --chunks A B it walks from the smaller chunk to
+  the larger in steps of 4096, inclusive. The table marks all chunks within FLAT_BAND of both bests.
+  --phase both runs decode, then the combined walk around 8192 at the decode result. The final settings include
+  the chunk only if every start gave both samples and exactly one chunk is marked; otherwise choose it from the
   table.
 
 It prints each step's candidates (decode: every round's tok/s and the median; prefill: the total prompt ms, cold and
-later turns), what each step kept, the share PcieAuto settled on and any move of the share during a start's measured
-rounds, the confirmations, where each default comes from, the starts and the wall time, and as the last line the
+later turns), what each step kept, for Qwen the share PcieAuto settled on and any move of the share during a start's
+measured rounds, any confirmations, where each default comes from, the starts and the wall time, and as the last line the
 tuned settings in one line: the variables as NAME=value, any tuned server flags (DeepSeek's --prefill-chunk), `--`,
 then the engine flags. Replace the settings that were tuned; leave other settings as given. In run-renza.sh export
 variables before `exec` and put flags into `args` before or after its `--` as shown. A single step's line is its
 unconfirmed result; a standalone combined walk prints only comparisons, not a settings line. --log-dir DIR saves
 each start's whole server output in a separate file; without it, no files are written.
 --dry-run prints every command a run would start (with its variables), with its step, the prefill workload's sizes
-and an estimate of the wall time, and starts nothing: it cannot know the results, so it assumes the most starts
-(every candidate improves, except STRATA_PREFILL_CPU_SHARE=0, so that the climb of its limit is listed; leave-one-out
-starts are slower, so all picks stay for the final comparison), a share
-settled at a native pack's start-up default, and START_SECONDS, the request times and the prompt speeds below.
-The DeepSeek dry run keeps the given drafter mode, runs climbs to their farther bounds, and assumes different
-chunk optima in both (up in decode, down in prefill) to show the full walk. Dry runs never write server logs.
+and an estimate of the wall time, and starts nothing. It assumes the most starts. For Qwen every candidate improves,
+except STRATA_PREFILL_CPU_SHARE=0, so that the climb of its limit is listed; leave-one-out starts are slower, so all
+picks stay for the final comparison. It assumes a share settled at a native pack's start-up default, and START_SECONDS,
+the request times and the prompt speeds below.
+The DeepSeek dry run climbs towards the farther bound, takes the other thread count and cache setting, and
+walks the full chunk range in combined and both. Dry runs never write server logs.
 """
 import argparse
 import json
@@ -243,32 +233,23 @@ TUNED = ("--pcie-frac", "--spec-min-p", "--pool-workers", *ADAPT_FLAGS)
 DECODE_VARIABLES = (ADAPT_FETCH, FETCH_MIN, FETCH_MARGIN)
 PREFILL_VARIABLES = (TWO_PASS, W4A8, CPU_SHARE, CPU_SHARE_MAX, NV_CHUNK)
 KV_DISK_FLAGS = ("--kv-disk-dir", "--kv-disk-space-mb")
-DSPARK, DRAFT_VRAM, DRAFT_VRAM_ALIAS = "--dspark", "MAYA_DS4_DRAFT_VRAM", "DS4_DRAFT_VRAM"
-SUFFIX, CPU_THREADS, PCIE_FRAC = "--suffix-draft", "--cpu-threads", "--pcie-frac"
-PREFILL_CHUNK, COPY_DMA = "--prefill-chunk", "DS4_FLOW_COPY_DMA"
-DS_DECODE_STEPS = (PREFILL_CHUNK, SUFFIX, CPU_THREADS, PCIE_FRAC)
-DS_CAP_VARIABLES = (DRAFT_VRAM, DRAFT_VRAM_ALIAS)
+HOT_EXP, ENGRAM_CACHE = "DS4_DSPARK_HOT_EXP", "DS4_ENGRAM_CACHE_MB"
+CPU_THREADS, PREFILL_CHUNK = "--cpu-threads", "--prefill-chunk"
+DS_DECODE_STEPS = (HOT_EXP, CPU_THREADS, ENGRAM_CACHE)
+DS_VARIABLES = ("DS4_STREAM", "DS4_COPY_PIN", "DS4_DSPARK_VRAM", HOT_EXP, ENGRAM_CACHE)
 STREAM_FORCE = "DS4_STREAM_FORCE"   # the engine's test switch for the PCIe split: never inherited by a calibration
-THREADS_SHARE = "threads-share"     # --step's name for --cpu-threads and --pcie-frac together
-DS_DRAFT_CLIMB = (0, 8, 0, 128)
-# --suffix-draft's distinct values: the engine raises 1 and 2 to 3, 0 is lookup off; no upper limit in the engine,
-# the climb stops at 16. The climb runs over their positions: from 3 (position 1), its neighbours are 0 and 4.
-DS_SUFFIX_VALUES = (0, *range(3, 17))
-DS_SUFFIX_CLIMB = (1, 1, 0, len(DS_SUFFIX_VALUES) - 1)
-DS_THREADS_CLIMB = (6, 1, 1, 16)
-DS_PCIE_CLIMB = (0.35, PCIE_STEP, 0.0, 1.0)
-DS_CHUNK_CLIMB = (16384, 4096, 256, 32768)
-DS_CLIMBS = {DRAFT_VRAM: (DS_DRAFT_CLIMB, str, False),
-             PREFILL_CHUNK: (DS_CHUNK_CLIMB, str, False),
-             SUFFIX: (DS_SUFFIX_CLIMB, lambda i: str(DS_SUFFIX_VALUES[round(i)]), False),
-             CPU_THREADS: (DS_THREADS_CLIMB, str, True),
-             PCIE_FRAC: (DS_PCIE_CLIMB, lambda v: f"{v:.2f}", True)}
+DS_HOT_DEFAULT = 16
+DS_HOT_STEP, DS_HOT_LOW, DS_HOT_HIGH = 8, 0, 128
+DS_THREADS = ("6", "8")
+DS_CACHE_MB = "512"
+DS_CHUNK_CLIMB = (8192, 4096, 256, 32768)
 DS_WARM_UPS = 3
 DS_PROMPT_TIMING = re.compile(r"ds4-server: chat ctx=\d+\.\.\d+:(\d+).* prompt done (\d+)\.(\d{3})s$")
 DS_CPU_LANE = re.compile(r"ds4: CPU lane: (?:[^,]+, )?(\d+) threads")
 DS_CHUNK_LEND = re.compile(r"ds4: CUDA\d+ lends the prompt path .*chunks of (?:up to )?\d+ tokens")
 DS_CHUNK_FALLBACK = re.compile(r"ds4: the prompt path's buffers .*do not fit.*: chunks of \d+")
-DS_START_SECONDS = 135.0
+DS_START_SECONDS = 190.0
+DS_DECODE_TPS = 20.0
 # --dry-run's assumptions: any count from 6 up has three smaller candidates; 0.55 is a native pack's start-up share
 DRY_RUN_WORKERS = 8
 DRY_RUN_LOG = ["strata generate: PCIe probe: (dry run) -> pcie_frac 0.55 (default 0.55)",
@@ -277,7 +258,6 @@ DRY_RUN_LOG = ["strata generate: PCIe probe: (dry run) -> pcie_frac 0.55 (defaul
                "prefill: the CPU share is ON by default for prompt chunks up to 3072 tokens"]
 DRY_RUN_GAIN = 1.1
 DRY_RUN_SLOWER = {CPU_SHARE: "0"}
-DS_DRY_CENTERS = {name.lstrip("-"): float(label(grid[0])) for name, (grid, label, _) in DS_CLIMBS.items()}
 # the estimate: a start until /v1/models answers (0.2.13 here: 111-113 s from one start's end to the next's readiness,
 # GPU session of 2026-11-10), a 128-token warm-up and a 512-token answer (fourth calibration run: 30 starts, ~70 s
 # each), the prompt speeds of 8-128K cold prompts (3000-3900 tok/s) and of 1.5-1.8K turns at 20K (700-1300 tok/s)
@@ -574,10 +554,10 @@ class Decode(Phase):
 
 
 class DeepSeekDecode(Decode):
-    base_label = "base"                # cap 0 and chunk 16384, not the engine's defaults
+    base_label = "base"
     server_flags = (PREFILL_CHUNK,)
     start_seconds = DS_START_SECONDS
-    warm_up_seconds, answer_seconds = 4.3, 17.1  # 128 and 512 tokens at about 30 tok/s
+    warm_up_seconds, answer_seconds = WARM_UP_MAX_NEW / DS_DECODE_TPS, MAX_NEW / DS_DECODE_TPS
 
     def warm_ups(self, settings, first):
         return DS_WARM_UPS
@@ -657,7 +637,7 @@ class Prefill(Phase):
 class DeepSeekPrefill(Prefill):
     server_flags = (PREFILL_CHUNK,)
     start_seconds = DS_START_SECONDS
-    cold_tps, turn_tps, answer_seconds = 1500.0, 500.0, 0.6
+    cold_tps, turn_tps, answer_seconds = 1500.0, 500.0, PREFILL_MAX_NEW / DS_DECODE_TPS
 
     def prompt_samples(self, log):
         return [(int(m[1]), int(m[2]) * 1000 + int(m[3])) for line in log if (m := DS_PROMPT_TIMING.search(line))]
@@ -822,9 +802,8 @@ class DryRun:
     """Prints commands instead of starting them. Candidates improve except DRY_RUN_SLOWER; leave-one-out starts
     are slower so every pick stays (the most starts). Adds up the estimated wall time."""
 
-    def __init__(self, deepseek_env=None, walk=False):
+    def __init__(self, deepseek_env=None):
         self.deepseek_env = deepseek_env
-        self.walk = walk
         self.starts = 0
         self.seconds: dict[str, float] = {}
         self.counts: dict[str, int] = {}
@@ -840,10 +819,12 @@ class DryRun:
         slower = False
         if self.deepseek_env is None:
             slower = any(settings.get(k) == v for k, v in DRY_RUN_SLOWER.items())
-        elif phase.name != "combined" and step in DS_DRY_CENTERS:
-            downward = self.walk and phase.name == "prefill"
-            delta = float(label) - DS_DRY_CENTERS[step]
-            slower = delta > 0 if downward else delta < 0
+        elif step == HOT_EXP:
+            center = int(phase.base_settings[HOT_EXP])
+            downward = center - DS_HOT_LOW > DS_HOT_HIGH - center
+            slower = int(label) > center if downward else int(label) < center
+        elif phase.name == "prefill" and step == PREFILL_CHUNK.lstrip("-"):
+            slower = int(label) < DS_CHUNK_CLIMB[0]
         if step == "leave-one-out" or slower:
             value = 1.0 / value
         return phase.dry(value) | {"starts": [self.starts], "log": DRY_RUN_LOG if self.deepseek_env is None else [],
@@ -1023,87 +1004,54 @@ def calibrate_deepseek(runner, phase, names, single):
     if speed(base) <= 0:
         sys.exit(f"cannot calibrate DeepSeek {phase.name}: the base start gave no sample")
     base_seconds = time.monotonic() - began
-    cap, chunk = str(DS_DRAFT_CLIMB[0]), str(DS_CHUNK_CLIMB[0])
-    chunk_line = next((line.strip() for line in reversed(base["log"])
-                       if DS_CHUNK_FALLBACK.search(line) or DS_CHUNK_LEND.search(line)), None)
-    threads = next((m[1] for line in reversed(base["log"]) if (m := DS_CPU_LANE.search(line))), None)
-    found = {DRAFT_VRAM: (cap, "reference, all drafter experts on the CPU lane"),
-             PREFILL_CHUNK: (chunk, "calibration base; server flag"),
-             SUFFIX: ("3", "engine default"),
-             CPU_THREADS: (threads, "base start's log" if threads else "automatic; no log line"),
-             PCIE_FRAC: ("automatic", "engine times the CPU and PCIe lanes")}
-    steps = []
+    steps, found = [], {}
+    current = base
     for name in names:
-        grid, label, measure_center = DS_CLIMBS[name]
-        step = climb_step(runner, phase, base, name, *grid, label, measure_center=measure_center)
-        center, stride, low, high = grid
-        if name == SUFFIX:
-            step["name"] = f"{name} over {', '.join(map(str, DS_SUFFIX_VALUES))} from {label(center)}"
+        settings = current["settings"]
+        start = settings.get(name, "unset")
+        if name == HOT_EXP:
+            center = int(start)
+            found[name] = (start, "environment" if name in os.environ else "calibration base")
+            step = climb_step(runner, phase, current, name, center, DS_HOT_STEP, DS_HOT_LOW, DS_HOT_HIGH, str)
+            step["name"] = f"{name} from {center} by {DS_HOT_STEP} ({DS_HOT_LOW}..{DS_HOT_HIGH})"
+        elif name == PREFILL_CHUNK:
+            center, stride, low, high = DS_CHUNK_CLIMB
+            found[name] = (start, "calibration base; server flag")
+            step = climb_step(runner, phase, current, name, *DS_CHUNK_CLIMB, str)
+            step["name"] = f"{name} from {center} by {stride} ({low}..{high})"
+            chunk_line = next((line.strip() for line in reversed(base["log"])
+                               if DS_CHUNK_FALLBACK.search(line) or DS_CHUNK_LEND.search(line)), None)
+            if chunk_line:
+                step["note"] = f"base: {chunk_line}"
         else:
-            step["name"] = f"{name} from {label(center)} by {stride} ({low}..{high})"
-        if name == PREFILL_CHUNK and chunk_line:
-            step["note"] = f"base: {chunk_line}"
+            began = time.monotonic()
+            if name == CPU_THREADS:
+                threads = next((m[1] for line in reversed(current["log"]) if (m := DS_CPU_LANE.search(line))), None)
+                found[name] = (start, f"command; {threads} threads in the log" if threads else "command")
+                fewer, more = DS_THREADS
+                other = more if start == fewer else fewer
+                trial = runner.measure(name.lstrip("-"), other, phase, settings | {name: other})
+                take = beats(trial, current) if start == fewer else speed(trial) >= speed(current) * (1 - MIN_GAIN)
+            else:
+                found[name] = (start, "environment")
+                if name in settings:
+                    other = "unset"
+                    trial = runner.measure(name, other, phase, {k: v for k, v in settings.items() if k != name})
+                    take = not beats(current, trial)
+                else:
+                    other = DS_CACHE_MB
+                    trial = runner.measure(name, other, phase, settings | {name: other})
+                    take = beats(trial, current)
+            step = {"name": f"{name} {start} / {other}", "trials": {DEFAULT: current, other: trial},
+                    "winner": other if take else DEFAULT, "seconds": time.monotonic() - began}
+        step.update(base_label=start, verdict="kept")
         steps.append(step)
+        current = step["trials"][step["winner"]]
     steps[0]["seconds"] += base_seconds
-    found = {name: found[name] for name in names}
-    if single:
-        return steps, found, steps[0]["trials"][steps[0]["winner"]]["settings"]
-    picks = [step["trials"][step["winner"]] for step in steps if step["winner"] != DEFAULT]
-    return steps, found, finish_phase(runner, phase, steps, base, picks)
-
-
-def calibrate_threads_share(runner, phase):
-    """--cpu-threads and --pcie-frac together: the thread walk with the share automatic, then a share climb at the
-    walk's count and at each higher count it measured within FLAT_BAND of it."""
-    began = time.monotonic()
-    base = runner.measure("base", phase.base_label, phase, phase.base_settings)
-    center, stride, low, high = DS_THREADS_CLIMB
-    walked = {}
-
-    def measure(threads):
-        walked[threads] = runner.measure(CPU_THREADS.lstrip("-"), str(threads), phase,
-                                         phase.base_settings | {CPU_THREADS: str(threads)})
-        return speed(walked[threads])
-
-    start = measure(center)
-    if speed(base) <= 0 or start <= 0:
-        sys.exit(f"cannot calibrate DeepSeek threads and share: the base start or the one at {center} threads gave "
-                 "no sample")
-    count, reference = center, start
-    while count + stride <= high and (rate := measure(count + stride)) > reference * (1.0 + FLAT_BAND):
-        count, reference = count + stride, rate
-    if count == center:
-        while count - stride >= low and measure(count - stride) >= start * (1.0 - FLAT_BAND):
-            count -= stride
-    note = (f"up while more than {FLAT_BAND:.0%} faster than the count before, else down while within {FLAT_BAND:.0%} "
-            f"of the speed at {center}")
-    if speed(base) > reference * (1.0 + FLAT_BAND):
-        note += (f"; the {phase.base_label} (the engine's own count) is more than {FLAT_BAND:.0%} faster than "
-                 f"{max(count, center)}")
-    steps = [{"name": f"{CPU_THREADS} from {center} by {stride} ({low}..{high}), {PCIE_FRAC} automatic",
-              "trials": {DEFAULT: base} | {str(threads): trial for threads, trial in walked.items()},
-              "winner": str(count), "verdict": "result", "note": note, "seconds": time.monotonic() - began}]
-    grid, label, measure_center = DS_CLIMBS[PCIE_FRAC]
-    floor = speed(walked[count]) * (1.0 - FLAT_BAND)
-    for threads in sorted(n for n, trial in walked.items() if n >= count and speed(trial) >= floor):
-        step = climb_step(runner, phase, walked[threads], PCIE_FRAC, *grid, label, measure_center=measure_center)
-        steps.append(step | {"name": f"{PCIE_FRAC} from {label(grid[0])} by {grid[1]} ({grid[2]}..{grid[3]}) at "
-                                     f"{CPU_THREADS} {threads}", "base_label": "automatic", "threads": threads})
-    own = next((m[1] for line in reversed(base["log"]) if (m := DS_CPU_LANE.search(line))), None)
-    found = {CPU_THREADS: (own, "base start's log" if own else "automatic; no log line"),
-             PCIE_FRAC: ("automatic", "engine times the CPU and PCIe lanes")}
-    return steps, found, steps[1]["trials"][steps[1]["winner"]]["settings"]
-
-
-def report_threads_share(steps):
-    climbs = steps[1:]
-    shares = sorted({label for step in climbs for label in step["trials"]} - {DEFAULT})
-    print("\nthreads against the PCIe share (median tok/s)")
-    print(f"  {'threads':>7} {'automatic':>9} " + " ".join(f"{share:>5}" for share in shares))
-    for step in climbs:
-        trials = step["trials"]
-        cells = " ".join(f"{speed(trials[share]):5.1f}" if share in trials else f"{'':5}" for share in shares)
-        print(f"  {step['threads']:>7} {speed(trials[DEFAULT]):9.1f} {cells}")
+    if phase.name == "prefill" and not single:
+        picks = [current] if current is not base else []
+        return steps, found, finish_phase(runner, phase, steps, base, picks)
+    return steps, found, current["settings"]
 
 
 def finish_phase(runner, phase, steps, base, picks):
@@ -1263,7 +1211,7 @@ def main():
                                        "[--log-dir DIR] [--dry-run] -- RENZA-COMMAND ...",
                                  description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--phase", choices=("decode", "prefill", "both", "combined"), default="both",
-                    help="what to tune (default: both, decode then prefill; combined is DeepSeek only)")
+                    help="what to tune (default: both, decode then prefill for Qwen or combined for DeepSeek)")
     ap.add_argument("--step", metavar="NAME", help="run just this DeepSeek decode or prefill step")
     ap.add_argument("--chunks", nargs=2, type=int, metavar=("A", "B"), help="endpoints for --phase combined")
     ap.add_argument("--center", type=int, metavar="CHUNK", help="where --phase combined's walk around starts")
@@ -1290,10 +1238,10 @@ def main():
     host = flag_value(server, "--host") or "127.0.0.1"
     host = "127.0.0.1" if host == "0.0.0.0" else host
     decode = options.phase in ("decode", "both")
-    prefill = options.phase in ("prefill", "both")
     combined = options.phase == "combined"
+    walk = combined or (deepseek and options.phase == "both")
+    prefill = options.phase in ("prefill", "both") and not walk
     single = options.step is not None
-    pair = single and decode and options.step == THREADS_SHARE
     if not deepseek and (combined or single):
         ap.error("--phase combined and --step are DeepSeek only")
     if single and options.phase not in ("decode", "prefill"):
@@ -1309,7 +1257,7 @@ def main():
     if not around and (options.center is not None or options.floor is not None):
         ap.error("--center and --floor are for --phase combined without --chunks")
     center = chunk if options.center is None else options.center
-    floor = low if options.floor is None else options.floor
+    floor = stride if options.floor is None else options.floor
     if not low <= floor <= center <= high:
         ap.error(f"--floor and --center must be in {low}..{high}, the floor not above the center")
 
@@ -1317,42 +1265,28 @@ def main():
     removed = []
     base_source = "measured from the engine's defaults"
     if deepseek:
-        modes = [v for f, v in zip(engine, engine[1:]) if f == DSPARK]
-        drafter = modes[-1:] != ["none"]
-        decode_steps = DS_DECODE_STEPS if decode else ()
-        if decode and drafter:
-            decode_steps = (DRAFT_VRAM,) + decode_steps
-        prefill_steps = (PREFILL_CHUNK,) if prefill else ()
-        if pair:
-            decode_steps = (CPU_THREADS, PCIE_FRAC)
-        elif single:
-            names = {name.lstrip("-"): name for name in decode_steps + prefill_steps}
-            if options.step not in names:
-                ap.error(f"--step for this phase and drafter mode must be one of: "
-                         f"{', '.join([*names, THREADS_SHARE] if decode else names)}")
-            only = (names[options.step],)
-            decode_steps, prefill_steps = (only, ()) if decode else ((), only)
-
-        tune_cap = DRAFT_VRAM in decode_steps
-        tune_chunk = PREFILL_CHUNK in decode_steps + prefill_steps
-        tuned_variables = (DS_CAP_VARIABLES if tune_cap or not drafter else ()) + (STREAM_FORCE,)
-        all_variables = DS_CAP_VARIABLES + (COPY_DMA,)
-        tuned_flags = tuple(name for name in decode_steps if name in (SUFFIX, CPU_THREADS, PCIE_FRAC))
-        tuned_flags += (PREFILL_CHUNK,)   # the chunk is a server flag: a copy in the engine part never stays
-        base_source = "reset for calibration"
-        print(f"DSpark {'on' if drafter else 'off'} (as given)")
-        if drafter and (tune_cap or not any(k in os.environ for k in DS_CAP_VARIABLES)):
-            settings[DRAFT_VRAM] = str(DS_DRAFT_CLIMB[0])
-            why = "decode base" if tune_cap else "no draft VRAM cap was given"
-            print(f"using {DRAFT_VRAM}={settings[DRAFT_VRAM]} ({why})")
-        if PREFILL_CHUNK in decode_steps:
-            settings[PREFILL_CHUNK] = str(chunk)
-        server_chunks = [v for f, v in zip(server[1:], server[2:]) if f == PREFILL_CHUNK]
-        if tune_chunk or combined:
-            if server_chunks:
-                removed.append((PREFILL_CHUNK, server_chunks[-1]))
+        names = DS_DECODE_STEPS if decode else (PREFILL_CHUNK,)
+        if single:
+            steps = {name.lstrip("-"): name for name in names}
+            if options.step not in steps:
+                ap.error(f"--step for this phase must be one of: {', '.join(steps)}")
+            names = (steps[options.step],)
+        if decode:
+            if HOT_EXP in names:
+                settings[HOT_EXP] = os.environ.get(HOT_EXP, str(DS_HOT_DEFAULT))
+            if CPU_THREADS in names:
+                settings[CPU_THREADS] = flag_value(engine, CPU_THREADS)
+            if ENGRAM_CACHE in names and ENGRAM_CACHE in os.environ:
+                settings[ENGRAM_CACHE] = os.environ[ENGRAM_CACHE]
+        tuned_variables = (STREAM_FORCE,)
+        all_variables = DS_VARIABLES
+        tuned_flags = (PREFILL_CHUNK, "--pcie-frac")
+        base_source = "not used for calibration"
+        if prefill or combined:
+            if (v := flag_value(server, PREFILL_CHUNK)) is not None:
+                removed.append((PREFILL_CHUNK, v))
             server = without_flags(server, (PREFILL_CHUNK,))
-        elif not server_chunks and (v := flag_value(engine, PREFILL_CHUNK)) is not None:
+        elif PREFILL_CHUNK not in server and (v := flag_value(engine, PREFILL_CHUNK)) is not None:
             server = with_flags(server, {PREFILL_CHUNK: v})
         if "--verbose" not in engine:
             engine += ["--verbose"]
@@ -1368,15 +1302,17 @@ def main():
     unset = [f"{k}={v}" for k, v in os.environ.items() if k in tuned_variables]
     if unset:
         print(f"removed from the environment ({base_source}): " + shlex.join(unset))
+    if deepseek:
+        # Pass the measured variables through settings so the cache can also be measured unset.
+        for name in variables_of(settings):
+            env.pop(name, None)
     inherited = {k: v for k, v in env.items() if k in all_variables}
     if inherited:
         print("kept from the environment (not tuned in this run): " + shown(inherited))
-    if deepseek and COPY_DMA not in env:
-        print(f"{COPY_DMA} is not set: every start runs with the engine's default (off)")
-    if prefill or combined:
+    if prefill or walk:
         removed = [(f, v) for f in KV_DISK_FLAGS if (v := flag_value(server, f)) is not None]
         if removed:
-            name = "combined" if combined else "prefill"
+            name = "combined" if walk else "prefill"
             print(f"removed from the command in the {name} phase (no KV from an earlier start): "
                   + shlex.join(sum(removed, ())))
         prefill_server = without_flags(server, KV_DISK_FLAGS)
@@ -1385,16 +1321,14 @@ def main():
 
     if options.dry_run:
         if deepseek:
-            print("dry run, assumed: climbs run to their farther bounds and every pick passes confirmation. "
-                  "Removed variables are unset unless listed on the start.")
-            if decode and prefill:
-                print("dry run, assumed: decode climbs up and prefill down for the chunk, to show the full walk.")
+            print("dry run, assumed: climbs run to their farther bounds, the other thread count and cache setting "
+                  "win, and the combined walk covers the full range.")
         else:
             print(f"dry run, assumed: every candidate is faster than the best so far (the most starts) except "
                   f"{shown(DRY_RUN_SLOWER)}; leave-one-out starts are slower (all picks kept), an engine count of "
                   f"{DRY_RUN_WORKERS} pool workers, the share settled at "
                   f"0.55 (a native pack's start-up default)")
-        runner = DryRun(inherited if deepseek else None, decode and prefill)
+        runner = DryRun(inherited if deepseek else None)
     else:
         with socket.socket() as probe:
             if probe.connect_ex((host, int(port))) == 0:
@@ -1402,37 +1336,29 @@ def main():
         runner = Server(f"http://{host}:{port}", flag_value(server, "--api-key"), env, options.log_dir)
     began = time.monotonic()
     results = []
-    walked = None
     if decode:
         phase = decode_type(server, engine)
         if deepseek:
             phase.base_settings = settings
-            if pair:
-                steps, found, settings = calibrate_threads_share(runner, phase)
-            else:
-                steps, found, settings = calibrate_deepseek(runner, phase, decode_steps, single)
+            steps, found, settings = calibrate_deepseek(runner, phase, names, single)
         else:
             steps, found, settings = calibrate_decode(runner, phase)
         results.append((phase, steps, found))
     if prefill:
-        decode_chunk = int(settings.get(PREFILL_CHUNK, chunk))
         if deepseek:
             settings = settings | {PREFILL_CHUNK: str(chunk)}
         phase = prefill_type(prefill_server, engine, settings, workload)
         if deepseek:
-            steps, found, settings = calibrate_deepseek(runner, phase, prefill_steps, single)
+            steps, found, settings = calibrate_deepseek(runner, phase, names, single)
         else:
             steps, found, settings = calibrate_prefill(runner, phase)
         results.append((phase, steps, found))
-        if deepseek and decode and decode_chunk != int(settings[PREFILL_CHUNK]):
-            walked = (decode_chunk, int(settings[PREFILL_CHUNK]))
-            settings = {k: v for k, v in settings.items() if k != PREFILL_CHUNK}
-    if combined or walked:
+    if walk:
         walk_phase = DeepSeekCombined(prefill_server, engine, settings, workload)
-        if around:
+        if options.chunks is None:
             walk_trials = walk_around(runner, walk_phase, center, floor)
         else:
-            walk_trials = walk_chunks(runner, walk_phase, options.chunks if combined else walked)
+            walk_trials = walk_chunks(runner, walk_phase, options.chunks)
     if options.dry_run:
         for name, count in runner.counts.items():
             print(f"{name}: {count} starts, about {runner.seconds[name] / 60:.0f} min")
@@ -1443,19 +1369,15 @@ def main():
         return
     for phase, steps, found in results:
         report(phase, steps, found)
-    if pair:
-        report_threads_share(results[0][1])
-    if combined or walked:
+    if walk:
         marked, complete = report_combined(walk_phase, walk_trials)
-        if walked:
+        if decode:
             if len(marked) == 1 and complete:   # a chunk with no sample could have been the one to take
                 settings[PREFILL_CHUNK] = str(marked[0])
             else:
                 print(f"Choose {PREFILL_CHUNK} from the combined table ({len(marked)} marked).")
     print(f"\n{runner.starts} starts, {(time.monotonic() - began) / 60:.1f} min in total")
     if not combined:
-        if deepseek and not drafter:
-            print(f"Unset {DRAFT_VRAM} and {DRAFT_VRAM_ALIAS} when using {DSPARK} none.")
         print(result_line(settings, decode_type.server_flags))
 
 

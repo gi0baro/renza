@@ -27,18 +27,10 @@ uv run tools/qwen/mtp_fetch.py verify --out data/qwen/mtp
 uv run tools/qwen/mtp_rt.py --src data/qwen/mtp --draft-vocab data/qwen/draft_vocab.bin --out data/qwen/mtp/rt
 ```
 
-DeepSeek-V4.1-Flash-1017 (CoderPlus240, IQ2_XXS):
+DeepSeek-V4.1-Flash-1214 (ISTA GSQ-RCO IQ1_M, the original Engram tables):
 
 ```sh
 tools/deepseek41/download.sh --models /data/ML/models-renza
-uv run tools/deepseek41/drafter_pack.py --dir /data/ML/models-renza/deepseek41-flash-1017/dspark-src \
-    --out data/deepseek41-flash-1017/dspark
-uv run tools/deepseek41/vision_pack.py --dir /data/ML/models-renza/deepseek41-flash-1017/vision-src \
-    --out data/deepseek41-flash-1017/vision
-uv run tools/deepseek41/pack_gguf.py --model /data/ML/models-renza/deepseek41-flash-1017 \
-    --engram /data/ML/models-renza/deepseek41-flash-1017/engram \
-    --drafter data/deepseek41-flash-1017/dspark/dspark.json --vision data/deepseek41-flash-1017/vision \
-    --out data/deepseek41-flash-1017/pack
 ```
 
 ## Run
