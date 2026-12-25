@@ -1,8 +1,9 @@
 /* renza-vision --mmproj PATH [--max-tokens N] IMAGE OUT.sve
+ * renza-vision --model PATH [--cpu|--gpu] IMAGE OUT.sve
  *
  * Encodes one image and writes strata-vision's SVE1 file: int32 LE
  * {0x31455653, n_tokens, nx, ny, n_embd}, then float32 [n_tokens][n_embd]
- * with row i at (x = i % nx, y = i / nx).  Prints "OK n nx ny ms" (ms from
+ * (Mistral separators count toward n_tokens, not nx). Prints "OK n nx ny ms" (ms from
  * reading the image to the written file, as strata-vision). */
 #include "renza_vision.h"
 
@@ -16,7 +17,8 @@
 #define MAX_IMAGE_BYTES (64u * 1024u * 1024u)
 
 static void usage(void) {
-    fprintf(stderr, "usage: renza-vision --mmproj PATH [--max-tokens N] IMAGE OUT.sve\n");
+    fprintf(stderr, "usage: renza-vision --mmproj PATH [--max-tokens N] IMAGE OUT.sve\n"
+                    "       renza-vision --model PATH [--cpu|--gpu] IMAGE OUT.sve\n");
     exit(2);
 }
 
@@ -70,12 +72,20 @@ static bool write_sve(const char *path, const renza_vision_rows *rows) {
 }
 
 int main(int argc, char **argv) {
-    const char *mmproj = NULL, *image = NULL, *out = NULL;
+    const char *mmproj = NULL, *model = NULL, *image = NULL, *out = NULL;
+    bool cpu = false, gpu = false, limit = false;
     unsigned long max_tokens = DEFAULT_MAX_TOKENS;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--mmproj") == 0 && i + 1 < argc) {
             mmproj = argv[++i];
+        } else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
+            model = argv[++i];
+        } else if (strcmp(argv[i], "--cpu") == 0) {
+            cpu = true;
+        } else if (strcmp(argv[i], "--gpu") == 0) {
+            gpu = true;
         } else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) {
+            limit = true;
             char *end = NULL;
             max_tokens = strtoul(argv[++i], &end, 10);
             if (!end || *end || max_tokens > UINT32_MAX) usage();
@@ -89,18 +99,24 @@ int main(int argc, char **argv) {
             usage();
         }
     }
-    if (!mmproj || !image || !out) usage();
+    if (!image || !out || (model && mmproj) || (!model && !mmproj)) usage();
+    if ((mmproj && (cpu || gpu)) || (model && limit) || (cpu && gpu)) usage();
 
     char err[512] = {0};
-    renza_vision_encoder *enc = renza_vision_encoder_open(mmproj, (uint32_t)max_tokens, err, sizeof(err));
-    if (!enc) fail(err);
+    renza_vision_encoder *enc = NULL;
+    renza_mistral5_vision *m5 = NULL;
+    if (model) m5 = renza_mistral5_vision_open(model, !cpu, err, sizeof(err));
+    else enc = renza_vision_encoder_open(mmproj, (uint32_t)max_tokens, err, sizeof(err));
+    if (!enc && !m5) fail(err);
 
     const double t0 = now_ms();
     size_t len = 0;
     uint8_t *data = read_image(image, &len, err, sizeof(err));
     if (!data) fail(err);
     renza_vision_rows rows;
-    if (!renza_vision_encoder_encode(enc, data, len, &rows, err, sizeof(err))) fail(err);
+    bool ok = m5 ? renza_mistral5_vision_encode(m5, data, len, NULL, &rows, err, sizeof(err))
+                 : renza_vision_encoder_encode(enc, data, len, &rows, err, sizeof(err));
+    if (!ok) fail(err);
     free(data);
     if (!write_sve(out, &rows)) {
         snprintf(err, sizeof(err), "cannot write %s", out);
@@ -109,5 +125,6 @@ int main(int argc, char **argv) {
     printf("OK %u %u %u %.0f\n", rows.token_count, rows.grid_width, rows.grid_height, now_ms() - t0);
     renza_vision_rows_free(&rows);
     renza_vision_encoder_close(enc);
+    renza_mistral5_vision_close(m5);
     return 0;
 }

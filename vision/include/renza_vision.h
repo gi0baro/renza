@@ -18,7 +18,7 @@ extern "C" {
 typedef struct renza_vision_encoder renza_vision_encoder;
 
 /* One encoded image.  rows is token_count x embd_dim floats from malloc
- * (released with free()).  Rows are in raster order over the merged
+ * (released with free()).  Qwen rows are in raster order over the merged
  * grid: row i is at x = i % grid_width, y = i / grid_width (ds4's
  * 2x2-window patch order makes merged row i the window at that position).
  * fingerprint is the SHA-256 of the decoded, oriented image. */
@@ -49,6 +49,32 @@ bool renza_vision_encoder_encode(renza_vision_encoder *enc, const uint8_t *encod
 /* Frees rows and zeroes *rows.  NULL is a no-op. */
 void renza_vision_rows_free(renza_vision_rows *rows);
 void renza_vision_encoder_close(renza_vision_encoder *enc);
+
+/* Mistral 5: the encoder is appended to the language GGUF. GPU mode pins
+ * the tensor data at open; gpu=false selects the memory-mapped CPU reference.
+ * GPU mode uses the caller's current CUDA device. No CPU fallback. */
+typedef struct renza_mistral5_vision renza_mistral5_vision;
+renza_mistral5_vision *renza_mistral5_vision_open(const char *model_path, bool gpu,
+                                                 char *err, size_t errlen);
+
+/* One contiguous 256-byte-aligned device range, ready for use on return,
+ * or NULL on failure. Both callbacks are required for a non-NULL lender.
+ * release runs after synchronization, also on failure. NULL lender means
+ * cudaMalloc/cudaFree. CPU mode never calls the lender. */
+typedef struct {
+    void *context;
+    void *(*borrow)(void *context, size_t bytes);
+    void (*release)(void *context, void *device, size_t bytes);
+} renza_vision_lender;
+
+/* Same ownership and error contract as renza_vision_encoder_encode. The
+ * grid excludes separators. With breaks enabled and both markers present,
+ * token_count = (grid_width + 1) * grid_height: each raster line ends in
+ * the language embedding of [IMG_BREAK], or [IMG_END] on the last line. */
+bool renza_mistral5_vision_encode(const renza_mistral5_vision *enc, const uint8_t *encoded,
+                                 size_t encoded_len, const renza_vision_lender *lender,
+                                 renza_vision_rows *out, char *err, size_t errlen);
+void renza_mistral5_vision_close(renza_mistral5_vision *enc);
 
 #ifdef __cplusplus
 }

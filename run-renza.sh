@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: %s PRESET\nPresets: qwen, qwen-loop, deepseek\n' "$0" >&2
+    printf 'Usage: %s PRESET\nPresets: qwen, qwen-loop, deepseek, nemochonk\n' "$0" >&2
     exit 2
 }
 
@@ -48,6 +48,18 @@ case $1 in
             --engram "$model/engram"
             --dspark-gguf "$model/dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf"
             --reserve-mib 390 --cpu-threads 6
+        )
+        ;;
+    nemochonk)
+        # Integer kernels. Writing: NCX_EXP_I8=1 (experts), NCX_IQ_FP32=0 (dense weights).
+        # Reading a prompt: NCX_GROUPED_I8=1; set it to 0 to read in floating point again (about 25% slower).
+        export NCX_EXP_I8=1 NCX_IQ_FP32=0 NCX_GROUPED_I8=1
+        args=(
+            -c 1000000
+            -m "$RENZA_MODELS/nemochonk-nano/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf"
+            --kv-disk-dir "$RENZA_KV_DIR" --kv-disk-space-mb 12288
+            --
+            --kv bf16 --cpu-experts 6
         )
         ;;
     *) usage ;;

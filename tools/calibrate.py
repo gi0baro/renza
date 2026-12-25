@@ -6,6 +6,8 @@
     uv run tools/calibrate.py [--phase decode|prefill|both|combined] [--step NAME | --chunks A B]
                              [--center CHUNK] [--floor CHUNK] [--log-dir DIR] [--dry-run]
                              -- RENZA-COMMAND ... -- ENGINE-FLAGS ...
+    uv run tools/calibrate.py --phase A|B|B-confirm|C [--step NAME | --candidates NAME ...]
+                             [--noise A-LOG] [--log-dir DIR] [--dry-run] -- RENZA-COMMAND ...
 
 The command is the full renza command line, its engine part after its own `--`. A setting is a flag or an
 environment variable of the engine. The tool starts the command once per measurement (the candidate's flags replaced,
@@ -13,8 +15,8 @@ or added if absent, the rest as given; the candidate's variables set in the serv
 environment inherited), waits for /v1/models, sends greedy streamed chat completions with thinking off, and stops the
 server before the next start. URL, port and API key come from the command's --host, --port and --api-key.
 
-The command's model GGUF selects the procedure by its general.architecture: deepseek41 runs DeepSeek's procedure;
-otherwise the Qwen procedure below applies. --phase decode tunes decode speed, prefill the time to read prompts.
+The command's model GGUF selects the procedure by its general.architecture: mistral5 runs NemoChonk's procedure,
+deepseek41 DeepSeek's, otherwise Qwen's. --phase decode tunes decode speed, prefill the time to read prompts.
 For Qwen the settings a chosen phase tunes are reset before its base measurement, so the old calibration is not
 the baseline. --phase both (the default) runs decode and then prefill for Qwen, decode and then combined for
 DeepSeek, each second phase at the decode result.
@@ -116,8 +118,29 @@ reserve unchanged. The chunk is a server flag, not an engine flag.
   the chunk only if every start gave both samples and exactly one chunk is marked; otherwise choose it from the
   table.
 
-It prints each step's candidates (decode: every round's tok/s and the median; prefill: the total prompt ms, cold and
-later turns), what each step kept, for Qwen the share PcieAuto settled on and any move of the share during a start's
+NemoChonk (mistral5): run one part at a time on the current nemochonk preset, drafting on. Every start removes
+both KV disk flags, samples free VRAM on GPU 0 and sums RENZA_NCX_STATS=1. Writing is the decode workload with
+three warm-up rounds. Reading is the prefill workload. Writing at depth continues the 128K cold conversation with
+the three turns of the first decode conversation; its median excludes turns that did not reuse the long prefix.
+  A: all three measurements. --step noise repeats the preset. cpu-experts: an explicit --cpu-experts also
+  replaces the engine's start-up timing of the CPU / upload split by fixed caps (and lets the CPU serve drafted
+  windows), so a count cannot be compared with the automatic policy alone: two starts, --cpu-experts 8 and 6,
+  give 8 against automatic (the policy), 6 against 8 (the threads) and 6 against automatic (6 is kept for the
+  chunk step when within 3% of automatic on all three). chunk compares NCX_PP_CHUNK unset with 0 (no borrowing)
+  at that result, on reading and writing at depth (change for >3% on both). Alone, each step starts at the
+  given preset.
+  B: one base, then each named candidate alone against it, in this order (default all; --step NAME for one):
+  kv (--kv q8), exp_i8 (NCX_EXP_I8=1), iq_fp32 (NCX_IQ_FP32=0), grouped_i8 (NCX_GROUPED_I8=1). Every start runs
+  the same three measurements in the same order as the base (the expert pool's state depends on what ran
+  before); the table says what each candidate is judged on: kv on reading and depth, exp_i8 and iq_fp32 on
+  writing and depth, grouped_i8 on reading. --noise A-LOG shows A's noise alongside. No automatic choices. --step chunk repeats A's chunk comparison with NCX_GROUPED_I8=1.
+  B-confirm --candidates NAME ...: one start with the named changes together, all three measurements.
+  C: one start on the preset with default sampling and thinking, seed 5505 instead of the greedy request options.
+  --step nodraft: the same start with --spec 0 (drafting off, its head not loaded), a reference only.
+  Dry runs assume six threads win. A and B run separately: apply the reviewed settings to the preset between parts.
+
+For Qwen and DeepSeek it prints each step's candidates (decode: every round's tok/s and the median; prefill: the
+total prompt ms, cold and later turns), what each step kept, for Qwen the share PcieAuto settled on and any move of the share during a start's
 measured rounds, any confirmations, where each default comes from, the starts and the wall time, and as the last line the
 tuned settings in one line: the variables as NAME=value, any tuned server flags (DeepSeek's --prefill-chunk), `--`,
 then the engine flags. Replace the settings that were tuned; leave other settings as given. In run-renza.sh export
@@ -143,6 +166,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -250,6 +274,16 @@ DS_CHUNK_LEND = re.compile(r"ds4: CUDA\d+ lends the prompt path .*chunks of (?:u
 DS_CHUNK_FALLBACK = re.compile(r"ds4: the prompt path's buffers .*do not fit.*: chunks of \d+")
 DS_START_SECONDS = 190.0
 DS_DECODE_TPS = 20.0
+NC_PARTS = ("A", "B", "B-confirm", "C")
+NC_THREADS, NC_CHUNK = "--cpu-experts", "NCX_PP_CHUNK"
+NC_CANDIDATES = {"kv": ("--kv", "q8"), "exp_i8": ("NCX_EXP_I8", "1"),
+                 "iq_fp32": ("NCX_IQ_FP32", "0"), "grouped_i8": ("NCX_GROUPED_I8", "1")}
+NC_START_SECONDS, NC_DECODE_TPS = 30.0, 60.0
+NC_SEED = 5505
+NC_PROGRESS = re.compile(r"ds4-server: chat ctx=\d+\.\.(\d+):\d+.* prefill chunk (\d+)/(\d+)")
+NC_STATS = re.compile(r"\[ncx\] request: \d+ tokens, (\d+) windows \((\d+) plain\), "
+                      r"MTP kept (\d+) of (\d+), lookup kept (\d+) of (\d+)")
+NC_SAMPLER = ("nvidia-smi", "-i", "0", "--query-gpu=memory.free", "--format=csv,noheader,nounits", "-lms", "500")
 # --dry-run's assumptions: any count from 6 up has three smaller candidates; 0.55 is a native pack's start-up share
 DRY_RUN_WORKERS = 8
 DRY_RUN_LOG = ["strata generate: PCIe probe: (dry run) -> pcie_frac 0.55 (default 0.55)",
@@ -580,11 +614,14 @@ class Prefill(Phase):
         server.chat(model, [{"role": "user", "content": self.workload["warm_up"]}], PREFILL_MAX_NEW)
         for prompt in self.workload["cold"]:
             server.chat(model, [{"role": "user", "content": prompt}], PREFILL_MAX_NEW)
+        self.grow(server, model)
+        return {}
+
+    def grow(self, server, model):
         history = []
         for prompt in self.workload["growing"]:
             history.append({"role": "user", "content": prompt})
             history.append({"role": "assistant", "content": server.chat(model, history, PREFILL_MAX_NEW)[1]})
-        return {}
 
     def prompt_samples(self, log):
         # the engine logs a request's prompt line when the next request starts or the server stops, so the
@@ -673,6 +710,112 @@ class DeepSeekCombined(DeepSeekPrefill):
 
     def summary(self, trial):
         return f"decode {self.decode.summary(trial['decode'])}, {super().summary(trial['prefill'])}"
+
+
+class NanoDecode(Decode):
+    start_seconds = NC_START_SECONDS
+    warm_up_seconds, answer_seconds = WARM_UP_MAX_NEW / NC_DECODE_TPS, MAX_NEW / NC_DECODE_TPS
+
+    def warm_ups(self, settings, first):
+        return SETTLE_WARM_UPS
+
+
+class NanoWorkload(Prefill):
+    start_seconds = NC_START_SECONDS
+    cold_tps, turn_tps, answer_seconds = 1900.0, 1000.0, PREFILL_MAX_NEW / NC_DECODE_TPS
+
+    def __init__(self, server, engine, workload, writing=True, reading=True):
+        super().__init__(server, engine, {}, workload)
+        self.decode = NanoDecode(server, engine) if writing else None
+        self.reading = reading
+        self.metrics = ("writing", "reading", "depth") if reading and writing else (
+            ("writing", "depth") if writing else ("reading",))
+        self.name = "+".join(self.metrics) + ("" if reading else " (128K setup)")
+
+    def run(self, server, model, log, settings, first):
+        if not self.decode:
+            return super().run(server, model, log, settings, first)
+        fields = self.decode.run(server, model, log, settings, first)
+        if self.reading:
+            for prompt in [self.workload["warm_up"], *self.workload["cold"][:-1]]:
+                server.chat(model, [{"role": "user", "content": prompt}], PREFILL_MAX_NEW)
+        history = [{"role": "user", "content": self.workload["cold"][-1]}]
+        history.append({"role": "assistant", "content": server.chat(model, history, PREFILL_MAX_NEW)[1]})
+        fields["depth"] = []
+        for prompt in CONVERSATIONS[0]:
+            history.append({"role": "user", "content": prompt})
+            sample, answer = server.chat(model, history, MAX_NEW)
+            history.append({"role": "assistant", "content": answer})
+            fields["depth"].append(sample)
+        if self.reading:
+            self.grow(server, model)
+        return fields
+
+    def finish(self, fields, log):
+        # ctx alone can miss a checkpoint restored by begin(). The adapter's first progress callback
+        # precedes feed; the displayed denominator minus the current count is the work left.
+        prompts = []
+        progress = None
+        for line in log:
+            if progress is None:
+                progress = NC_PROGRESS.search(line)
+            if done := DS_PROMPT_TIMING.search(line):
+                if progress is None:
+                    print(f"      missing first prefill position for {line.strip()}")
+                    return None
+                total, current, limit = map(int, progress.groups())
+                prompts.append((total - (limit - current), total, int(done[2]) * 1000 + int(done[3])))
+                progress = None
+        preceding = SETTLE_WARM_UPS * len(WARM_UP_PROMPTS) + ROUNDS * len(CONVERSATIONS) if self.decode else 0
+        expected = preceding + (1 + self.requests if self.reading else 1) + (ROUNDS if self.decode else 0)
+        if len(prompts) != expected:
+            print(f"      {len(prompts)} prompt lines for {expected} requests")
+            return None
+        trial = {}
+        if self.decode:
+            trial["writing"] = self.decode.finish(fields, log)
+            first = preceding + (1 + len(COLD_TOKENS) if self.reading else 1)
+            rates = []
+            for i, sample in enumerate(fields["depth"], first):
+                reused, total, _ = prompts[i]
+                # The checkpoint just before a trailing [THINK][/THINK] is valid too.
+                if reused < prompts[i - 1][1] - 2:
+                    sample = None
+                print(f"      depth turn {i - first + 1}: {reused}/{total} reused, "
+                      + (f"{sample:.1f} tok/s" if sample is not None else "no sample"))
+                if sample is not None:
+                    rates.append(sample)
+            trial["depth"] = {"rates": rates, "speed": median(rates)}
+            del prompts[first:first + ROUNDS]
+        if self.reading:
+            samples = [(total - reused, ms) for reused, total, ms in prompts]
+            trial["reading"] = self.prompt_trial(samples, preceding)
+            for size, sample in zip(COLD_TOKENS, samples[preceding + 1:]):
+                print(f"      cold ~{size}: {rate(sample)}")
+        return trial
+
+    def summary(self, trial):
+        parts = []
+        if self.decode:
+            parts.append(f"writing {self.decode.row(trial['writing'])} tok/s")
+        if self.reading:
+            parts.append(f"reading {self.row(trial['reading'])}")
+        if self.decode:
+            parts.append("depth " + (self.decode.value(trial["depth"]) if trial["depth"]["rates"] else "no sample"))
+        return "; ".join(parts)
+
+    def failed(self):
+        return {}
+
+    def dry(self, value):
+        return {key: {"speed": value} for key in self.metrics}
+
+    def estimate(self, settings, first):
+        seconds = super().estimate(settings, first) if self.reading else (
+            self.start_seconds + estimated_tokens(self.workload["cold"][-1]) / self.cold_tps + self.answer_seconds)
+        if self.decode:
+            seconds += self.decode.estimate(settings, first) - self.start_seconds + ROUNDS * self.decode.answer_seconds
+        return seconds
 
 
 def totals(read: list[tuple[int, int]]) -> tuple[int, int]:
@@ -770,11 +913,16 @@ class Server:
             rates.append(median(round_rates))
         return rates
 
+    daily_seed = None
+
     def chat(self, model: str, messages: list[dict], max_new: int) -> tuple[float | None, str]:
         """Decode tok/s of one streamed request (None if too short) and the answer's text."""
         body = {"model": model, "messages": messages, "stream": True,
                 "temperature": 0, "max_tokens": max_new, "chat_template_kwargs": {"enable_thinking": False},
                 "stream_options": {"include_usage": True}}
+        if self.daily_seed is not None:
+            del body["temperature"], body["chat_template_kwargs"]
+            body["seed"] = self.daily_seed
         request = urllib.request.Request(self.url + "/v1/chat/completions", json.dumps(body).encode(),
                                          self.headers | {"Content-Type": "application/json"})
         first = last = None
@@ -796,6 +944,38 @@ class Server:
         if tokens <= MIN_TOKENS or first is None or last <= first:
             return None, "".join(answer)
         return (tokens - 1) / (last - first), "".join(answer)
+
+
+class NanoServer(Server):
+    def measure(self, step, label, phase, settings):
+        path = self.log_dir / f"{self.starts + 1:03d}.free-mib" if self.log_dir else None
+        with (path.open("w+") if path else tempfile.TemporaryFile(mode="w+")) as samples:
+            sampler = subprocess.Popen(NC_SAMPLER, stdout=samples)
+            try:
+                trial = super().measure(step, label, phase, settings)
+                if sampler.poll() is not None:
+                    sys.exit("nvidia-smi exited during sampling")
+            finally:
+                sampler.terminate()
+                sampler.wait(timeout=10)
+            samples.seek(0)
+            free = min(map(int, samples), default=None)
+        if free is None:
+            sys.exit("nvidia-smi gave no free VRAM samples")
+        log = trial["log"]
+        for tag in ("[ncx] host link", "[ncx] CPU experts:", "[ncx] elastic KV", "[ncx] ARCH",
+                    "[ncx] grouped prefill experts", "[pp-pool] prefill chunk"):
+            line = next((line.strip() for line in log if tag in line), None)
+            print("      " + (line or f"{tag} not logged"))
+        stats = [tuple(map(int, m.groups())) for line in log if (m := NC_STATS.search(line))]
+        if stats:
+            windows, plain, mtp, proposed, lookup, guesses = map(sum, zip(*stats))
+            draft = f"{windows} windows ({plain} plain), MTP {mtp}/{proposed}, lookup {lookup}/{guesses}"
+        else:
+            draft = "no draft counters logged"
+        trial["observations"] = f"lowest free {free} MiB; {draft} ({len(stats)} counter lines)"
+        print("      " + trial["observations"], flush=True)
+        return trial
 
 
 class DryRun:
@@ -1205,14 +1385,168 @@ def print_workload(workload: dict):
           f"{', '.join(SOURCE_DIRS)}, {workload['used']} of {workload['chars']} characters used")
 
 
+def calibrate_nemochonk(ap, options, server, engine, host, port):
+    part, step = options.phase, options.step
+    names = options.candidates
+    if part not in NC_PARTS or any(x is not None for x in (options.chunks, options.center, options.floor)):
+        ap.error("NemoChonk requires --phase A, B, B-confirm or C and no chunk walk options")
+    if names and (part not in ("B", "B-confirm") or step or len(set(names)) != len(names)):
+        ap.error("give --candidates once for B or B-confirm, without --step or duplicate names")
+    if part == "B-confirm" and not names:
+        ap.error("B-confirm requires --candidates NAME ...")
+    steps = {"A": ("noise", "cpu-experts", "chunk"), "B": (*NC_CANDIDATES, "chunk"), "C": ("nodraft",)}.get(part, ())
+    if step and step not in steps:
+        ap.error(f"invalid --step for {part}; allowed: {', '.join(steps) or 'none'}")
+    if options.noise and part not in ("B", "B-confirm"):
+        ap.error("--noise takes part A's calibrate.log for B or B-confirm")
+    noise = None
+    if options.noise:
+        noise = next((line for line in options.noise.read_text().splitlines() if line.startswith("A noise:")), None)
+        if noise is None:
+            ap.error(f"no A noise line in {options.noise}")
+    if "NCX_CPU_EXPERTS" in os.environ or flag_value(engine, "--spec") == "0":
+        ap.error("NemoChonk needs drafting on and NCX_CPU_EXPERTS unset (it overrides --cpu-experts)")
+    env = dict(os.environ)
+    settings = {"RENZA_NCX_STATS": "1"}
+    for key in ("NCX_EXP_I8", "NCX_IQ_FP32", "NCX_GROUPED_I8", NC_CHUNK):
+        if key in env:
+            settings[key] = env.pop(key)
+    for key in (NC_THREADS, "--kv"):
+        if (value := flag_value(engine, key)) is not None:
+            settings[key] = value
+    if settings.get(NC_CHUNK) not in (None, "0") or settings.get(NC_THREADS) not in (None, "6"):
+        ap.error("expected NCX_PP_CHUNK unset or 0 and --cpu-experts absent or 6")
+    if part == "B" and step == "chunk":
+        settings["NCX_GROUPED_I8"] = "1"
+    elif part != "C":
+        for key, value in (("--kv", "bf16"), ("NCX_EXP_I8", "0"), ("NCX_IQ_FP32", "1"), ("NCX_GROUPED_I8", "0")):
+            if settings.get(key) != value:
+                ap.error(f"expected the floating-point preset ({key} {value})")
+    engine = without_flags(engine, (NC_THREADS,))
+    server = without_flags(server, KV_DISK_FLAGS)
+    sampling = f"default sampling and thinking, seed {NC_SEED}" if part == "C" else "temperature 0, thinking off"
+    print(f"NemoChonk {part}: disk KV flags removed; {sampling}")
+    workload = prefill_workload(Path(__file__).resolve().parent.parent)
+    print_workload(workload)
+    full = NanoWorkload(server, engine, workload)
+    if options.dry_run:
+        assumption = "assume 6 threads within 3%; " if part == "A" and not step else ""
+        print(f"dry run: {assumption}estimates include startup, warm-ups and 128K setup")
+        runner = DryRun()
+    else:
+        with socket.socket() as probe:
+            if probe.connect_ex((host, int(port))) == 0:
+                sys.exit(f"port {port} is in use: stop the server on it first")
+        runner = NanoServer(f"http://{host}:{port}", flag_value(server, "--api-key"), env, options.log_dir)
+        if part == "C":
+            runner.daily_seed = NC_SEED
+    began = time.monotonic()
+
+    def measure(label, config, phase=full):
+        detail = f"{label}, ~{phase.estimate(config, False):.0f} s"
+        if NC_CHUNK not in config:
+            detail += f", {NC_CHUNK} unset"
+        if options.dry_run:
+            return runner.measure(part, detail, phase, config)
+        print(f"  [{runner.starts + 1}] {phase.name} {detail}: {shown(variables_of(config))} "
+              f"{shlex.join(phase.command(config))}", flush=True)
+        trial = runner.measure(part, label, phase, config)
+        if not any(k in trial for k in phase.metrics) and label == "base":
+            sys.exit("cannot compare: base start failed")
+        if part in ("C", "B-confirm") and not all(trial.get(k) and speed(trial[k]) for k in phase.metrics):
+            sys.exit("incomplete measurement; see the start log")
+        return trial
+
+    metrics = full.metrics
+
+    def comparison(base, trial, keys):
+        values = []
+        for key in keys:
+            show = full.value if key == "reading" else full.decode.value
+            pair = [t.get(key) for t in (base, trial)]
+            valid = [sample and speed(sample) > 0 for sample in pair]
+            numbers = " -> ".join(show(sample) if ok else "no sample" for sample, ok in zip(pair, valid))
+            gain = f" ({speed(trial[key]) / speed(base[key]) - 1:+.1%})" if all(valid) else ""
+            values.append(f"{key} {numbers}{gain}")
+        return "; ".join(values)
+
+    if part == "C":
+        measure(*(("nodraft", settings | {"--spec": "0"}) if step else ("daily", settings)))
+    elif part == "A" or step == "chunk":
+        base = measure("base", settings)
+        if not all(base.get(k) and speed(base[k]) for k in metrics):
+            sys.exit("cannot compare: base missing a measurement")
+        if step in (None, "noise"):
+            repeat = measure("repeat", settings)
+            if not options.dry_run:
+                print("A noise: " + comparison(base, repeat, metrics))
+        if step in (None, "cpu-experts"):
+            other = settings.copy()
+            if NC_THREADS in other:
+                del other[NC_THREADS]
+            else:
+                other[NC_THREADS] = "6"
+            eight = None if NC_THREADS in settings else measure("cpu-experts-8", settings | {NC_THREADS: "8"})
+            trial = measure("cpu-experts", other)
+            if NC_THREADS in settings:
+                take = not options.dry_run and all(trial.get(k) and beats(trial[k], base[k]) for k in metrics)
+            else:
+                take = all(trial.get(k) and speed(trial[k]) >= speed(base[k]) * (1 - MIN_GAIN) for k in metrics)
+            if not options.dry_run:
+                if eight is not None:
+                    print("cpu-experts 8 against automatic (the policy): " + comparison(base, eight, metrics))
+                    print("cpu-experts 6 against 8 (the threads): " + comparison(eight, trial, metrics))
+                print("cpu-experts: " + comparison(base, trial, metrics))
+            if take:
+                base, settings = trial, other
+        if step in (None, "chunk"):
+            other = settings.copy()
+            if NC_CHUNK in other:
+                del other[NC_CHUNK]
+            else:
+                other[NC_CHUNK] = "0"
+            trial = measure("chunk", other)
+            if not options.dry_run:
+                print("chunk: " + comparison(base, trial, ("reading", "depth")))
+                if part == "A" and all(trial.get(k) and beats(trial[k], base[k]) for k in ("reading", "depth")):
+                    settings = other
+        if part == "A" and not options.dry_run and step != "noise":
+            print(f"speed rule (review against noise): cpu-experts {settings.get(NC_THREADS, 'auto')}, "
+                  f"{NC_CHUNK} {settings.get(NC_CHUNK, 'unset')}")
+    elif part == "B-confirm":
+        measure("+".join(names), settings | dict(NC_CANDIDATES[n] for n in names))
+    else:
+        selected = [step] if step else names or NC_CANDIDATES
+        base = measure("base", settings)
+        rows = []
+        for name, (key, value) in NC_CANDIDATES.items():
+            if name not in selected:
+                continue
+            judged = {"kv": "reading, depth", "grouped_i8": "reading"}.get(name, "writing, depth")
+            trial = measure(name, settings | {key: value})
+            if not options.dry_run:
+                rows.append(f"{name:12} | {judged:14} | {comparison(base, trial, metrics)} | {trial['observations']}")
+        if not options.dry_run:
+            print("\ncandidate    | judged on      | base -> candidate (speed change; inverse ms for reading) | observations")
+            print(f"{'base':12} | {base['observations']}")
+            print(*rows, sep="\n")
+    if noise:
+        print(noise)
+    elapsed = (f"about {sum(runner.seconds.values()) / 60:.1f}" if options.dry_run else
+               f"{(time.monotonic() - began) / 60:.1f}")
+    print(f"{runner.starts} {'start' if runner.starts == 1 else 'starts'}, {elapsed} min total")
+
+
 def main():
     ap = argparse.ArgumentParser(usage="uv run tools/calibrate.py [--phase decode|prefill|both|combined] "
                                        "[--step NAME | --chunks A B] [--center CHUNK] [--floor CHUNK] "
                                        "[--log-dir DIR] [--dry-run] -- RENZA-COMMAND ...",
                                  description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--phase", choices=("decode", "prefill", "both", "combined"), default="both",
-                    help="what to tune (default: both, decode then prefill for Qwen or combined for DeepSeek)")
-    ap.add_argument("--step", metavar="NAME", help="run just this DeepSeek decode or prefill step")
+    ap.add_argument("--phase", choices=("decode", "prefill", "both", "combined", *NC_PARTS), default="both",
+                    help="what to tune (default: both for Qwen/DeepSeek; required for NemoChonk)")
+    ap.add_argument("--step", metavar="NAME", help="run just this DeepSeek or NemoChonk step")
+    ap.add_argument("--candidates", nargs="+", choices=NC_CANDIDATES, help="part B (default all) or B-confirm")
+    ap.add_argument("--noise", type=Path, help="show the noise from part A's calibrate.log")
     ap.add_argument("--chunks", nargs=2, type=int, metavar=("A", "B"), help="endpoints for --phase combined")
     ap.add_argument("--center", type=int, metavar="CHUNK", help="where --phase combined's walk around starts")
     ap.add_argument("--floor", type=int, metavar="CHUNK", help="the smallest chunk of that walk")
@@ -1231,12 +1565,17 @@ def main():
     models = [v for f, v in zip(server[1:], server[2:]) if f in {"-m", "--model"}]
     model = models[-1] if models else "ds4flash.gguf"
     try:
-        deepseek = gguf_architecture(model) == "deepseek41"
+        architecture = gguf_architecture(model)
     except (OSError, ValueError, struct.error) as e:
         ap.error(f"cannot read the architecture of {model}: {e}")
-    decode_type, prefill_type = (DeepSeekDecode, DeepSeekPrefill) if deepseek else (Decode, Prefill)
     host = flag_value(server, "--host") or "127.0.0.1"
     host = "127.0.0.1" if host == "0.0.0.0" else host
+    if architecture == "mistral5":
+        return calibrate_nemochonk(ap, options, server, engine, host, port)
+    if options.phase in NC_PARTS or options.candidates or options.noise:
+        ap.error("--phase A/B/B-confirm/C, --candidates and --noise are NemoChonk only")
+    deepseek = architecture == "deepseek41"
+    decode_type, prefill_type = (DeepSeekDecode, DeepSeekPrefill) if deepseek else (Decode, Prefill)
     decode = options.phase in ("decode", "both")
     combined = options.phase == "combined"
     walk = combined or (deepseek and options.phase == "both")

@@ -110,6 +110,8 @@ struct renza_vocab {
     int im_start_id;
     int im_end_id;
     int endoftext_id;
+    bool tiktoken_bpe;
+    int tekken_special_count;
     str_i32_table token_to_id;
     str_i32_table merge_rank;
 };
@@ -185,17 +187,19 @@ static owned_str owned_copy(const char *ptr, uint64_t len) {
 
 /* Look up the merge rank for two adjacent BPE symbols. */
 static int bpe_rank(const renza_vocab *vocab, const owned_str *a, const owned_str *b) {
-    uint64_t len = a->len + 1 + b->len;
+    const size_t gap = vocab->tiktoken_bpe ? 0u : 1u;
+    uint64_t len = a->len + gap + b->len;
     char stack[512];
     char *buf = len <= sizeof(stack) ? stack : xmalloc((size_t)len);
-
-    memcpy(buf, a->ptr, (size_t)a->len);
-    buf[a->len] = ' ';
-    memcpy(buf + a->len + 1, b->ptr, (size_t)b->len);
-
+    memcpy(buf, a->ptr, a->len);
+    if (gap) buf[a->len] = ' ';
+    memcpy(buf + a->len + gap, b->ptr, b->len);
     int rank = -1;
-    table_get(&vocab->merge_rank, buf, len, &rank);
-
+    table_get(vocab->tiktoken_bpe ? &vocab->token_to_id : &vocab->merge_rank, buf, len, &rank);
+    if (vocab->tiktoken_bpe &&
+        (rank < vocab->tekken_special_count || rank >= vocab->n_vocab)) {
+        rank = -1;
+    }
     if (buf != stack) free(buf);
     return rank;
 }
@@ -204,6 +208,15 @@ static int bpe_rank(const renza_vocab *vocab, const owned_str *a, const owned_st
 static void bpe_emit_piece(const renza_vocab *vocab, renza_str raw_piece, renza_tokens *out) {
     uint64_t encoded_len = 0;
     char *encoded = byte_encode(raw_piece, &encoded_len);
+    if (vocab->tiktoken_bpe) {
+        int id = -1;
+        if (table_get(&vocab->token_to_id, encoded, encoded_len, &id) &&
+            id >= vocab->tekken_special_count && id < vocab->n_vocab) {
+            renza_tokens_push(out, id);
+            free(encoded);
+            return;
+        }
+    }
 
     int n_sym = 0;
     int cap_sym = 32;
@@ -401,12 +414,51 @@ static qwen4_char_info qwen4_char_at(const char *s, uint64_t len, uint64_t pos) 
     return c;
 }
 
+/* Tekken v15 has two ordered word alternatives, U*L+ then U+L*.
+ * U includes uppercase and titlecase letters, L includes lowercase.
+ * Uncased letters and marks match both. Remember the last such character
+ * so the greedy U* can give one back if there is no lowercase suffix. */
+static uint64_t tekken_word_end(const char *text, uint64_t len, uint64_t pos,
+                                bool require_lower) {
+    uint64_t last_both = pos, p = pos;
+    while (p < len) {
+        qwen4_char_info c = qwen4_char_at(text, len, p);
+        if (!(c.letter || c.mark) || DS4_QWEN4_CLASS(lower, c.cp)) break;
+        p = c.next;
+        if (!DS4_QWEN4_CLASS(upper, c.cp)) last_both = p;
+    }
+    if (!require_lower && p == pos) return pos;
+    const uint64_t split = p;
+    while (p < len) {
+        qwen4_char_info c = qwen4_char_at(text, len, p);
+        if (!(c.letter || c.mark) || DS4_QWEN4_CLASS(upper, c.cp)) break;
+        p = c.next;
+    }
+    return require_lower && p == split ? last_both : p;
+}
+
+static uint64_t tekken_word(const char *text, uint64_t len, uint64_t pos, qwen4_char_info c) {
+    const bool prefix = !c.letter && !c.number && c.cp != '\r' && c.cp != '\n';
+    for (int alt = 0; alt < 2; alt++) {
+        if (prefix) {
+            uint64_t end = tekken_word_end(text, len, c.next, alt == 0);
+            if (end > c.next) return end;
+        }
+        if (c.letter || c.mark) {
+            uint64_t end = tekken_word_end(text, len, pos, alt == 0);
+            if (end > pos) return end;
+        }
+    }
+    return pos;
+}
+
 /* Qwen3.8 pre-tokenization (tokenizer.ggml.pre = "qwen35"), the ordered
  * alternation
  *   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N} |
  *    ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
  * with the Unicode classes generated from the `regex` module. */
-static void bpe_tokenize_text_qwen35(const renza_vocab *vocab, const char *text, uint64_t len, renza_tokens *out) {
+static void bpe_tokenize_tiktoken(const renza_vocab *vocab, const char *text, uint64_t len, renza_tokens *out) {
+    const bool tekken = vocab->family == RENZA_MODEL_MISTRAL5;
     uint64_t pos = 0;
 
     while (pos < len) {
@@ -414,7 +466,32 @@ static void bpe_tokenize_text_qwen35(const renza_vocab *vocab, const char *text,
         qwen4_char_info cur = qwen4_char_at(text, len, pos);
         if (!cur.valid) break;
 
-        if (cur.cp == '\'' && cur.next < len) {
+        if (tekken) {
+            /* The lookahead in Tekken groups numbers in threes from the
+             * right. Count each run once, even on long numeric inputs. */
+            if (cur.number) {
+                uint64_t end = pos, digits = 0;
+                while (end < len) {
+                    qwen4_char_info c = qwen4_char_at(text, len, end);
+                    if (!c.number) break;
+                    end = c.next;
+                    digits++;
+                }
+                while (pos < end) {
+                    const uint64_t first = pos;
+                    const uint64_t n = (digits - 1) % 3 + 1;
+                    for (uint64_t j = 0; j < n; j++) utf8_peek_one(text, len, pos, &pos);
+                    bpe_emit_piece(vocab, (renza_str){ text + first, pos - first }, out);
+                    digits -= n;
+                }
+                continue;
+            }
+            pos = tekken_word(text, len, start, cur);
+            if (pos > start) {
+                bpe_emit_piece(vocab, (renza_str){ text + start, pos - start }, out);
+                continue;
+            }
+        } else if (cur.cp == '\'' && cur.next < len) {
             qwen4_char_info n1 = qwen4_char_at(text, len, cur.next);
             const uint32_t c1 = ascii_tolower_cp(n1.cp);
             if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
@@ -434,7 +511,7 @@ static void bpe_tokenize_text_qwen35(const renza_vocab *vocab, const char *text,
         }
 
         /* an optional non-letter prefix, then a run of letters and marks */
-        {
+        if (!tekken) {
             uint64_t run = UINT64_MAX;
             if (cur.letter || cur.mark) {
                 run = cur.next;
@@ -467,16 +544,16 @@ static void bpe_tokenize_text_qwen35(const renza_vocab *vocab, const char *text,
                 punct_pos = cur.next;
                 punct = qwen4_char_at(text, len, punct_pos);
             }
-            if (punct.valid && !punct.space && !punct.letter && !punct.mark && !punct.number) {
+            if (punct.valid && !punct.space && !punct.letter && (tekken || !punct.mark) && !punct.number) {
                 pos = punct_pos;
                 while (pos < len) {
                     qwen4_char_info scan = qwen4_char_at(text, len, pos);
-                    if (!scan.valid || scan.space || scan.letter || scan.mark || scan.number) break;
+                    if (!scan.valid || scan.space || scan.letter || (!tekken && scan.mark) || scan.number) break;
                     pos = scan.next;
                 }
                 while (pos < len) {
                     qwen4_char_info scan = qwen4_char_at(text, len, pos);
-                    if (!scan.valid || !(scan.cp == '\r' || scan.cp == '\n')) break;
+                    if (!scan.valid || !(scan.cp == '\r' || scan.cp == '\n' || (tekken && scan.cp == '/'))) break;
                     pos = scan.next;
                 }
                 bpe_emit_piece(vocab, (renza_str){ text + start, pos - start }, out);
@@ -533,8 +610,8 @@ static void bpe_tokenize_text_qwen35(const renza_vocab *vocab, const char *text,
  * token stream for code prompts and produces wrong long-context logits.
  */
 static void bpe_tokenize_text(const renza_vocab *vocab, const char *text, uint64_t len, renza_tokens *out) {
-    if (vocab->family == RENZA_MODEL_QWEN4) {
-        bpe_tokenize_text_qwen35(vocab, text, len, out);
+    if (vocab->family == RENZA_MODEL_QWEN4 || vocab->family == RENZA_MODEL_MISTRAL5) {
+        bpe_tokenize_tiktoken(vocab, text, len, out);
         return;
     }
 
@@ -667,6 +744,32 @@ static bool vocab_load(renza_vocab *vocab, const renza_model *model, renza_model
     vocab->im_end_id = -1;
     vocab->endoftext_id = -1;
 
+    if (family == RENZA_MODEL_MISTRAL5) {
+        renza_str pre;
+        vocab->tiktoken_bpe = renza_model_get_string(model, "tokenizer.ggml.pre", &pre) &&
+                              renza_str_eq(pre, (renza_str){"tekken", sizeof("tekken") - 1});
+        uint32_t special_count = 1000u;
+        (void)renza_model_get_u32(model, "tokenizer.ggml.tekken_special_count", &special_count);
+        vocab->tekken_special_count = (int)special_count;
+        if (!renza_model_get_token_id(model, "tokenizer.ggml.bos_token_id", &vocab->bos_id)) {
+            vocab->bos_id = vocab_lookup(vocab, "<s>");
+        }
+        if (!renza_model_get_token_id(model, "tokenizer.ggml.eos_token_id", &vocab->eos_id)) {
+            vocab->eos_id = vocab_lookup(vocab, "</s>");
+        }
+        vocab->system_id = vocab_lookup(vocab, "[SYSTEM_PROMPT]");
+        vocab->user_id = vocab_lookup(vocab, "[INST]");
+        vocab->assistant_id = vocab_lookup(vocab, "[/INST]");
+        vocab->think_start_id = vocab_lookup(vocab, "[THINK]");
+        vocab->think_end_id = vocab_lookup(vocab, "[/THINK]");
+        vocab->tool_call_start_id = vocab_lookup(vocab, "[TOOL_CALLS]");
+        vocab->tool_call_end_id = -1;
+        vocab->tool_response_start_id = vocab_lookup(vocab, "[TOOL_RESULTS]");
+        vocab->tool_response_end_id = vocab_lookup(vocab, "[/TOOL_RESULTS]");
+        vocab->dsml_id = -1;
+        return true;
+    }
+
     if (family == RENZA_MODEL_QWEN4) {
         /* ChatML without BOS; <|endoftext|> is the document separator and a
          * second generation stop. */
@@ -709,6 +812,21 @@ static bool vocab_load(renza_vocab *vocab, const renza_model *model, renza_model
 }
 
 static bool special_token_at(const renza_vocab *vocab, const char *p, size_t remaining, int *token, size_t *len) {
+    /* Match only this vocabulary's control tokens. In particular a code
+     * example containing <think> is ordinary text for Tekken. */
+    if (vocab->family == RENZA_MODEL_MISTRAL5) {
+        if (*p != '[' && *p != '<') return false;
+        const char close = *p == '[' ? ']' : '>';
+        size_t n = 1;
+        while (n < remaining && n < 32 && p[n] && p[n] != close) n++;
+        if (n == remaining || n == 32 || p[n] != close) return false;
+        int id = -1;
+        if (!table_get(&vocab->token_to_id, p, n + 1, &id) ||
+            id < 0 || id >= vocab->tekken_special_count) return false;
+        *len = n + 1;
+        *token = id;
+        return true;
+    }
     struct special {
         const char *text;
         int token;
@@ -863,6 +981,7 @@ char *renza_token_text(const renza_vocab *vocab, int token, size_t *len) {
 renza_model_family renza_gguf_family(const renza_model *model, const char **architecture) {
     static const char QWEN4_ARCH[] = "qwen4exp";
     static const char DEEPSEEK41_ARCH[] = "deepseek41";
+    static const char MISTRAL5_ARCH[] = "mistral5";
     renza_str arch;
     if (!renza_model_get_string(model, "general.architecture", &arch)) return 0;
     if (renza_str_eq(arch, (renza_str){ QWEN4_ARCH, sizeof(QWEN4_ARCH) - 1 })) {
@@ -873,12 +992,16 @@ renza_model_family renza_gguf_family(const renza_model *model, const char **arch
         if (architecture) *architecture = DEEPSEEK41_ARCH;
         return RENZA_MODEL_DEEPSEEK41;
     }
+    if (renza_str_eq(arch, (renza_str){ MISTRAL5_ARCH, sizeof(MISTRAL5_ARCH) - 1 })) {
+        if (architecture) *architecture = MISTRAL5_ARCH;
+        return RENZA_MODEL_MISTRAL5;
+    }
     return 0;
 }
 
 renza_vocab *renza_vocab_create(const renza_model *model, renza_model_family family,
                                char *err, size_t errlen) {
-    if (family != RENZA_MODEL_QWEN4 && family != RENZA_MODEL_DEEPSEEK41) {
+    if (family != RENZA_MODEL_QWEN4 && family != RENZA_MODEL_DEEPSEEK41 && family != RENZA_MODEL_MISTRAL5) {
         renza_set_error(err, errlen, "unsupported general.architecture in the GGUF");
         return NULL;
     }
@@ -942,7 +1065,7 @@ bool renza_token_is_stop_for_thinking(const renza_vocab *vocab, int token,
     /* In no-thinking mode the prompt already supplied the protocol close tag.
      * If the model emits another thinking tag, do not print or feed it back:
      * it is a control marker, not assistant content. */
-    if (!thinking_enabled && token_is_thinking_control(vocab, token)) {
+    if (!thinking_enabled && token_is_thinking_control(vocab, token) && vocab->family != RENZA_MODEL_MISTRAL5) {
         return true;
     }
     return false;

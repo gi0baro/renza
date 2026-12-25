@@ -66,6 +66,7 @@ typedef struct {
 typedef enum {
     RENZA_MODEL_QWEN4 = 1,       /* Qwen3.8-Flash-Next (GGUF architecture qwen4exp) */
     RENZA_MODEL_DEEPSEEK41 = 2,  /* DeepSeek V4.1 (GGUF architecture deepseek41) */
+    RENZA_MODEL_MISTRAL5 = 3,    /* Mistral 5 Nano (GGUF architecture mistral5) */
 } renza_model_family;
 
 /* Same values as ds4_think_mode. */
@@ -98,7 +99,10 @@ typedef enum {
 #define RENZA_OPTION_DEFAULT (-1)
 #define RENZA_OPTION_AUTO (-2)
 
-/* Flag names in the field comments are Strata's. */
+/* Flag names in the field comments are Strata's. Mistral 5 takes native_gguf,
+ * prefill_chunk (--tmax), max_context (--ctx), vram_reserve_mib, and ncx
+ * extra_args. Its embedded drafter is on unless --spec 0; --dmtp5 FILE
+ * replaces the embedded weights. */
 typedef struct {
     const char *pack_dir;        /* --pack (required for Qwen, optional for DeepSeek V4.1) */
     const char *native_gguf;     /* --native: first shard (required; selects the engine and supplies text metadata) */
@@ -140,7 +144,7 @@ void renza_engine_close(renza_engine *e);
 /* Queries: fixed after open, valid on a dead engine. */
 renza_model_family renza_engine_model_family(const renza_engine *e);
 /* Stable id of the model variant, a cache-compatibility key (ds4's variant
- * numbering: 4 is DeepSeek V4.1 Flash, 5 is Qwen3.8 Flash Next). */
+ * numbering: 4 is DeepSeek V4.1 Flash, 5 is Qwen3.8 Flash Next, 8 is Mistral 5 Nano). */
 int renza_engine_model_id(const renza_engine *e);
 /* Display name of the loaded model; owned by the engine. */
 const char *renza_engine_model_name(const renza_engine *e);
@@ -157,7 +161,8 @@ int renza_engine_spec(const renza_engine *e);
  * the in-process encoder opened from the mmproj (RENZA_ERROR with --vision
  * alone).  DeepSeek V4.1 reads its tower from the mmproj file; false when
  * the tower is absent, disabled with --vision off in extra_args or failed
- * to load. */
+ * to load. Mistral 5 opens its embedded encoder when present unless
+ * --vision off is passed in extra_args. */
 bool renza_engine_has_vision(const renza_engine *e);
 
 /* Pure helpers.  Allocation failure exits the process, as in ds4. */
@@ -179,7 +184,7 @@ int renza_engine_token_eos(const renza_engine *e);
 int renza_engine_token_user(const renza_engine *e);
 int renza_engine_token_assistant(const renza_engine *e);
 /* True at EOS (also <|endoftext|> for Qwen) and at <think> / </think> when
- * mode has thinking off. */
+ * mode has thinking off. Mistral 5 stops only at EOS. */
 bool renza_engine_token_is_stop(const renza_engine *e, int token, renza_think_mode mode);
 
 /* Pure helpers. */
@@ -195,7 +200,7 @@ const char *renza_think_mode_name(renza_think_mode mode);
 /* The smallest context in which Qwen keeps RENZA_THINK_MAX. */
 uint32_t renza_think_max_min_context(void);
 /* Qwen lowers MAX to HIGH below renza_think_max_min_context(); DeepSeek V4.1
- * keeps MAX at any context size. */
+ * and Mistral 5 keep MAX at any context size. */
 renza_think_mode renza_think_mode_for_context(renza_think_mode mode, int ctx_size,
                                               renza_model_family family);
 /* The reasoning-effort system instruction the family's chat template adds
@@ -208,7 +213,9 @@ const char *renza_think_effort_text(renza_think_mode mode, renza_model_family fa
  * embedding).  grid_width x grid_height is the merged patch grid.  For Qwen
  * it equals token_count and supplies Strata's M-RoPE positions.  DeepSeek V4.1
  * includes marker rows in token_count, so it is grid_height * (grid_width + 1)
- * + 2.  fingerprint identifies the image for the session's prefix checks; key
+ * + 2. Mistral 5 includes one separator per grid line when enabled, so
+ * token_count is grid_height * (grid_width + 1) with separators.
+ * fingerprint identifies the image for the session's prefix checks; key
  * is the 64-bit identity Strata's conversation cache matches on. */
 typedef struct {
     float *rows;
@@ -237,6 +244,8 @@ int renza_engine_vision_encode_memory(renza_engine *e, const uint8_t *encoded,
  * (token_start set to the first image row), zeroing *embedding.  Qwen appends
  * vision start, token_count image pads, vision end; DeepSeek V4.1 appends
  * token_count copies of its image token, including for the marker rows.
+ * Mistral 5 appends [IMG] per patch row, with [IMG_BREAK] after each
+ * grid line and [IMG_END] instead on the last when separators are enabled.
  * Precondition: has_vision.
  * On error prompt, *span and *embedding are unchanged. */
 int renza_prompt_append_vision(const renza_engine *e, renza_tokens *prompt,
@@ -259,7 +268,7 @@ typedef bool (*renza_cancel_fn)(void *ud);
  * and no penalties. */
 typedef struct {
     float temperature;      /* <= 0: greedy */
-    int top_k;              /* 0: off (Strata still keeps at most 64 candidates) */
+    int top_k;              /* 0: off (still capped at 512 candidates for Mistral 5, 64 otherwise) */
     float top_p;            /* <= 0 or >= 1: off */
     float min_p;            /* 0: off */
     int penalty_last_n;     /* 0: no penalties */
@@ -291,7 +300,8 @@ void renza_session_free(renza_session *s);
  * sync(p2), p2 extending p1, ends with the same tokens as sync(p2), not
  * always the same numbers: Strata reads the tail through decode windows or
  * batched depending on where it resumes.  With Strata's prompt cache off
- * (--prompt-cache 0) every sync reads from 0.
+ * (--prompt-cache 0) every sync reads from 0. For Mistral 5 the switch is
+ * --prefix-cache 0.
  * Preconditions: 1 <= prompt->len < ctx; every id in the vocabulary.
  * RENZA_OK: tokens == prompt, pos == prompt->len, checkpoint_valid, and the
  * next decode may pass RENZA_TOKEN_NONE.  RENZA_INTERRUPTED: tokens is the
@@ -332,7 +342,9 @@ int renza_session_reused(const renza_session *s);
  * Strata reads the prompt's last token in the first window.  For a token >= 0
  * right after a sync, Strata syncs prompt + token and decodes from there;
  * same tokens, but it reads again what it did not keep (all of it with the
- * prompt cache off), with no progress or cancel callback.
+ * prompt cache off), with no progress or cancel callback. Mistral 5 has
+ * already fed the last prompt token at sync: NONE samples one token and
+ * an explicit token starts a regular window.
  * Errors (negative): RENZA_ERROR (a refused call leaves the session as it
  * was; a failure invalidates it), RENZA_ENGINE_DEAD. */
 int renza_session_decode(renza_session *s, int token, const renza_sampling *sampling,
@@ -341,7 +353,7 @@ int renza_session_decode(renza_session *s, int token, const renza_sampling *samp
 /* Truncates tokens to pos (no-op when pos >= renza_session_pos(s)); a
  * negative pos is 0.
  * Keeps the token prefix, restoring the engine state in place where possible.
- * Otherwise (always for a Strata rewind that truncates tokens), checkpoint_valid
+ * Otherwise (always for a Qwen rewind that truncates tokens), checkpoint_valid
  * becomes false: the next sync of a prompt starting with the kept tokens
  * rebuilds the state.
  * Images not wholly below pos are dropped. */
@@ -353,13 +365,15 @@ void renza_session_invalidate(renza_session *s);
 /* Saved sessions, for a disk cache of conversations (the server's KV
  * store).  A saved session is the engine's state for tokens, bound to the
  * model files and engine settings that give the state its meaning; Strata's
- * is its session file (STRSESS v1).
+ * is its session file (STRSESS v1). Mistral 5 uses RNZANCX v1 for text,
+ * with the same state in RAM snapshots.
  * Not from a callback.
  *
  * Writes the session's state to a new file at path (replacing one there).
  * Available only when checkpoint_valid, which a progress callback never
  * sees: RENZA_UNAVAILABLE otherwise (also with Strata's prompt cache off);
- * no file is written.  Strata ends the request in flight first, as the next
+ * no file is written. Mistral 5 can save a valid live state even with
+ * --prefix-cache 0. Strata ends the request in flight first, as the next
  * sync would.  The session continues with the same tokens; on Strata the
  * next decode starts a new request as a decode that feeds a token right
  * after a sync does.  Errors: RENZA_ERROR (a session holding images; the

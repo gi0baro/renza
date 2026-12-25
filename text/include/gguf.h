@@ -58,7 +58,7 @@ typedef struct {
     uint32_t ndim;
     uint64_t dim[RENZA_GGUF_MAX_DIMS];
     uint32_t type;
-    uint64_t offset;   /* absolute, from the start of the file */
+    uint64_t offset;   /* absolute, from the start of this GGUF */
     uint64_t bytes;    /* 0 for a type the reader does not know */
 } renza_tensor;
 
@@ -77,11 +77,15 @@ typedef struct {
 
 /* On failure m holds nothing to close and err holds the reason. */
 bool renza_model_open(renza_model *m, const char *path, char *err, size_t errlen);
+/* Split off a second GGUF at a page-aligned offset after m's tensors.
+ * The two models close independently. Tensor offsets are relative to each map. */
+bool renza_model_take_tail(renza_model *tail, renza_model *m, uint64_t offset, char *err, size_t errlen);
 void renza_model_close(renza_model *m);
 renza_cursor renza_cursor_at(const renza_model *m, uint64_t pos);
 bool renza_cursor_string(renza_cursor *c, renza_str *s);
 bool renza_model_get_string(const renza_model *m, const char *key, renza_str *out);
 bool renza_model_get_u32(const renza_model *m, const char *key, uint32_t *out);
+bool renza_model_get_token_id(const renza_model *m, const char *key, int *out);
 bool renza_model_get_array(const renza_model *m, const char *key, renza_array_ref *out);
 
 /* On failure *out holds nothing to free and err holds the reason. */

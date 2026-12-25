@@ -137,6 +137,15 @@ static void test_think_modes(void) {
     CHECK(renza_think_effort_text(RENZA_THINK_MAX, RENZA_MODEL_QWEN4) == xhigh);
     CHECK(renza_think_effort_text(RENZA_THINK_MEDIUM, RENZA_MODEL_QWEN4) == NULL);
 
+    CHECK(renza_think_mode_for_context(RENZA_THINK_MAX, small, RENZA_MODEL_MISTRAL5) == RENZA_THINK_MAX);
+    CHECK(renza_think_effort_text(RENZA_THINK_NONE, RENZA_MODEL_MISTRAL5) == NULL);
+    CHECK(!strcmp(renza_think_effort_text(RENZA_THINK_LOW, RENZA_MODEL_MISTRAL5),
+                  "{\"reasoning_effort\": \"low\"}"));
+    CHECK(!strcmp(renza_think_effort_text(RENZA_THINK_MEDIUM, RENZA_MODEL_MISTRAL5),
+                  "{\"reasoning_effort\": \"high\"}"));
+    CHECK(!strcmp(renza_think_effort_text(RENZA_THINK_MAX, RENZA_MODEL_MISTRAL5),
+                  "{\"reasoning_effort\": \"max\"}"));
+
     CHECK(!renza_session_rewrite_requires_rebuild(5, 7, 5));
     CHECK(renza_session_rewrite_requires_rebuild(5, 7, 4));
 }

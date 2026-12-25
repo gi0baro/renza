@@ -15,7 +15,7 @@ extern "C" {
 /* The native GGUF's tokenizer and metadata (text/). */
 typedef struct renza_engine_text renza_engine_text;
 
-enum { RENZA_MODEL_ID_DEEPSEEK41 = 4, RENZA_MODEL_ID_QWEN4 = 5 };
+enum { RENZA_MODEL_ID_DEEPSEEK41 = 4, RENZA_MODEL_ID_QWEN4 = 5, RENZA_MODEL_ID_MISTRAL5_NANO = 8 };
 
 /* Metadata probe; 0 for an unreadable GGUF or unrecognized architecture. */
 renza_model_family renza_engine_gguf_family(const char *native_gguf);

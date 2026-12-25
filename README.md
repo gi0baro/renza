@@ -33,13 +33,21 @@ DeepSeek-V4.1-Flash-1214 (ISTA GSQ-RCO IQ1_M, the original Engram tables):
 tools/deepseek41/download.sh --models /data/ML/models-renza
 ```
 
+Mistral 5 Nano (NemoChonk 95B; Mistral's experts as released, dense weights Q8_0):
+
+```sh
+tools/nemochonk/download.sh --models /data/ML/models-renza
+```
+
 ## Run
 
 ```sh
 RENZA_API_KEY=... ./run-renza.sh qwen
 RENZA_API_KEY=... ./run-renza.sh qwen-loop
 RENZA_API_KEY=... ./run-renza.sh deepseek
+RENZA_API_KEY=... ./run-renza.sh nemochonk
 ```
 
-After an engine change, re-tune with `uv run tools/calibrate.py -- <the renza command line from run-renza.sh>`
-and paste the flags it prints into the preset.
+After an engine change, re-tune Qwen or DeepSeek with `uv run tools/calibrate.py -- <the renza command line from run-renza.sh>`
+and paste the flags it prints into the preset. For NemoChonk see `uv run tools/calibrate.py --help`,
+`tests/server/nc_calibrate.sh A --dry-run` and `tests/server/nc_perplexity.sh --dry-run`.

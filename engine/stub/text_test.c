@@ -301,6 +301,98 @@ static void test_raw_mode(void) {
     renza_model_close(&model);
 }
 
+/* ds4's test_tekken_pieces, with the pieces in GGUF's GPT-2 byte encoding.
+ * Offer BPE whole words spanning the boundaries too. Correct splitting
+ * must keep those larger tokens out of the result. */
+static void test_tekken(void) {
+    enum { SPECIAL = 64 };
+    const char *tokens[] = {
+        [0] = "<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
+        "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]",
+        [17] = "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", [32] = "[ARGS]",
+        [34] = "[THINK]", "[/THINK]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]",
+        [SPECIAL] = "Ā", [SPECIAL + ' '] = "Ġ",
+        [600] = "Hello", "World", "HelloWorld", "234", "567", "1234567",
+        "ÏĢ", "ÎĵÎµÎ¹Î±", "ÏĢÎĵÎµÎ¹Î±", "ï¼¡bc", "ï¼¡bcWorld",
+        "bc", "ab", "Ġworld", "<think>",
+    };
+    char printable[N_PRINTABLE][2] = {0};
+    for (int i = 0; i < N_PRINTABLE; i++) {
+        printable[i][0] = (char)(FIRST_PRINTABLE + i);
+        tokens[SPECIAL + FIRST_PRINTABLE + i] = printable[i];
+    }
+    const size_t count = sizeof(tokens) / sizeof(tokens[0]);
+    for (size_t i = 0; i < count; i++) if (!tokens[i]) tokens[i] = "";
+    gguf g;
+    gguf_begin(&g);
+    kv_string(&g, "general.architecture", "mistral5");
+    kv_string(&g, "tokenizer.ggml.pre", "tekken");
+    kv_u32(&g, "tokenizer.ggml.tekken_special_count", SPECIAL);
+    kv_u32(&g, "tokenizer.ggml.bos_token_id", 1);
+    kv_u32(&g, "tokenizer.ggml.eos_token_id", 2);
+    kv_strings(&g, "tokenizer.ggml.tokens", tokens, count);
+    kv_strings(&g, "tokenizer.ggml.merges", NULL, 0);
+    const bytes data = gguf_end(&g);
+    write_gguf(data.v, data.len);
+    free(data.v);
+
+    char err[256];
+    renza_engine *e = NULL;
+    if (open_engine(&e, err, sizeof(err)) != RENZA_OK) {
+        fprintf(stderr, "open: %s\n", err);
+        failures++;
+        return;
+    }
+    CHECK(renza_engine_model_family(e) == RENZA_MODEL_MISTRAL5);
+    CHECK(renza_engine_model_id(e) == 8);
+    CHECK(renza_engine_token_user(e) == 3 && renza_engine_token_assistant(e) == 4);
+    CHECK(renza_engine_token_eos(e) == 2);
+    CHECK(renza_engine_token_is_stop(e, 2, RENZA_THINK_HIGH));
+    CHECK(!renza_engine_token_is_stop(e, 34, RENZA_THINK_NONE));
+    CHECK(!renza_engine_token_is_stop(e, 35, RENZA_THINK_NONE));
+    expect_token_text(e, 607, "Γεια");
+    expect_token_text(e, 35, "[/THINK]");
+
+    renza_tokens out = {0};
+    static const char chat[] = "<s>[SYSTEM_PROMPT]X[/SYSTEM_PROMPT][MODEL_SETTINGS]{}[/MODEL_SETTINGS]"
+                               "[INST]Hello world[/INST][THINK]abc[/THINK][TOOL_CALLS]x[ARGS]{}"
+                               "</s>[TOOL_RESULTS]1[/TOOL_RESULTS]";
+    renza_engine_tokenize_chat(e, chat, sizeof(chat) - 1, &out);
+    const int want[] = {1, 17, SPECIAL + 'X', 18, 36, SPECIAL + '{', SPECIAL + '}', 37,
+                        3, 600, 613, 4, 34, SPECIAL + 'a', 611, 35, 9, SPECIAL + 'x', 32,
+                        SPECIAL + '{', SPECIAL + '}', 2, 7, SPECIAL + '1', 8};
+    CHECK(tokens_are(&out, want, sizeof(want) / sizeof(want[0])));
+    out.len = 0;
+    static const char bounded[] = "<think>\0[INST]";
+    renza_engine_tokenize_chat(e, bounded, sizeof(bounded) - 2, &out);
+    const int literal[] = {SPECIAL + '<', SPECIAL + 't', SPECIAL + 'h', SPECIAL + 'i', SPECIAL + 'n',
+                           SPECIAL + 'k', SPECIAL + '>', SPECIAL, SPECIAL + '[', SPECIAL + 'I',
+                           SPECIAL + 'N', SPECIAL + 'S', SPECIAL + 'T'};
+    CHECK(tokens_are(&out, literal, sizeof(literal) / sizeof(literal[0])));
+    renza_tokens_free(&out);
+    renza_engine_close(e);
+
+    renza_model model;
+    if (!renza_model_open(&model, gguf_path, err, sizeof(err))) {
+        fprintf(stderr, "model open: %s\n", err);
+        failures++;
+        return;
+    }
+    renza_vocab *vocab = renza_vocab_create(&model, RENZA_MODEL_MISTRAL5, err, sizeof(err));
+    CHECK(vocab != NULL);
+    static const char raw[] = "HelloWorld1234567πΓειαＡbcWorld";
+    renza_tokenize_text(vocab, raw, sizeof(raw) - 1, &out);
+    const int pieces[] = {600, 601, SPECIAL + '1', 603, 604, 606, 607, 609, 601};
+    CHECK(tokens_are(&out, pieces, sizeof(pieces) / sizeof(pieces[0])));
+    out.len = 0;
+    renza_tokenize_text(vocab, "<s>", 3, &out);
+    const int bos[] = {SPECIAL + '<', SPECIAL + 's', SPECIAL + '>'};
+    CHECK(tokens_are(&out, bos, 3));
+    renza_tokens_free(&out);
+    renza_vocab_free(vocab);
+    renza_model_close(&model);
+}
+
 int main(void) {
     const int fd = mkstemp(gguf_path);
     if (fd < 0) {
@@ -311,6 +403,7 @@ int main(void) {
     test_malformed();
     test_engine_routing();
     test_raw_mode();
+    test_tekken();
     unlink(gguf_path);
     if (failures) {
         fprintf(stderr, "renza-text tests: %d failed\n", failures);

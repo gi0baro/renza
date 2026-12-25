@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -149,6 +150,41 @@ bool renza_model_get_u32(const renza_model *m, const char *key, uint32_t *out) {
     if (!kv || kv->type != GGUF_VALUE_UINT32) return false;
     renza_cursor c = renza_cursor_at(m, kv->value_pos);
     return cursor_u32(&c, out);
+}
+
+bool renza_model_get_token_id(const renza_model *m, const char *key, int *out) {
+    renza_kv *kv = model_find_kv(m, key);
+    if (!kv) return false;
+
+    renza_cursor c = renza_cursor_at(m, kv->value_pos);
+    switch (kv->type) {
+    case GGUF_VALUE_UINT32: {
+        uint32_t v = 0;
+        if (!cursor_u32(&c, &v) || v > (uint32_t)INT_MAX) return false;
+        *out = (int)v;
+        return true;
+    }
+    case GGUF_VALUE_INT32: {
+        int32_t v = 0;
+        if (!cursor_read(&c, &v, sizeof(v)) || v < 0) return false;
+        *out = (int)v;
+        return true;
+    }
+    case GGUF_VALUE_UINT64: {
+        uint64_t v = 0;
+        if (!cursor_u64(&c, &v) || v > (uint64_t)INT_MAX) return false;
+        *out = (int)v;
+        return true;
+    }
+    case GGUF_VALUE_INT64: {
+        int64_t v = 0;
+        if (!cursor_read(&c, &v, sizeof(v)) || v < 0 || v > (int64_t)INT_MAX) return false;
+        *out = (int)v;
+        return true;
+    }
+    default:
+        return false;
+    }
 }
 
 bool renza_model_get_array(const renza_model *m, const char *key, renza_array_ref *out) {
@@ -337,6 +373,8 @@ static bool parse_metadata(renza_model *m, renza_cursor *c) {
     return true;
 }
 
+static bool read_header(renza_model *m, char *err, size_t errlen);
+
 bool renza_model_open(renza_model *m, const char *path, char *err, size_t errlen) {
     memset(m, 0, sizeof(*m));
     m->fd = open(path, O_RDONLY);
@@ -362,7 +400,24 @@ bool renza_model_open(renza_model *m, const char *path, char *err, size_t errlen
     }
     m->map = map;
     m->size = (uint64_t)st.st_size;
+    return read_header(m, err, errlen);
 
+fail:
+    renza_model_close(m);
+    return false;
+}
+
+bool renza_model_take_tail(renza_model *tail, renza_model *m, uint64_t offset, char *err, size_t errlen) {
+    if (offset >= m->size || m->size - offset < 4 || memcmp(m->map + offset, "GGUF", 4)) {
+        renza_set_error(err, errlen, "no embedded GGUF at byte %" PRIu64, offset);
+        return false;
+    }
+    *tail = (renza_model){.fd = -1, .map = m->map + offset, .size = m->size - offset};
+    m->size = offset;
+    return read_header(tail, err, errlen);
+}
+
+static bool read_header(renza_model *m, char *err, size_t errlen) {
     renza_cursor c = renza_cursor_at(m, 0);
     uint32_t magic, version;
     uint64_t n_tensors;

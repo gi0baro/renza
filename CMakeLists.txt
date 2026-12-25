@@ -28,6 +28,7 @@ set(STRATA_BUILD_CONVERSATION_TESTS ${RENZA_BUILD_STRATA_TESTS})
 # Child directories snapshot the original C flags here, before ds4's overrides below.
 add_subdirectory(engine/strata engine/strata EXCLUDE_FROM_ALL)
 add_subdirectory(engine/strata-dsv41 engine/strata-dsv41 EXCLUDE_FROM_ALL)
+add_subdirectory(engine/strata-ncx engine/strata-ncx EXCLUDE_FROM_ALL)
 
 # Strata's CPU tests renza runs; their executables are EXCLUDE_FROM_ALL: a setup test builds them first.
 set(strata_cpu_tests
@@ -42,7 +43,9 @@ set(strata_cpu_tests
 if(RENZA_BUILD_STRATA_TESTS)
     set_tests_properties(${strata_cpu_tests} DIRECTORY engine/strata
         PROPERTIES FIXTURES_REQUIRED strata_cpu_tests TIMEOUT 120)
-    add_custom_target(renza-strata-tests DEPENDS ${strata_cpu_tests})
+    add_test(NAME renza-ncx-mxfp4-test COMMAND renza-ncx-mxfp4-test)
+    set_tests_properties(renza-ncx-mxfp4-test PROPERTIES FIXTURES_REQUIRED strata_cpu_tests)
+    add_custom_target(renza-strata-tests DEPENDS ${strata_cpu_tests} renza-ncx-mxfp4-test)
     add_test(NAME strata-cpu-tests-build
         COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target renza-strata-tests)
     set_tests_properties(strata-cpu-tests-build PROPERTIES FIXTURES_SETUP strata_cpu_tests TIMEOUT 600)
@@ -75,7 +78,8 @@ find_package(Threads REQUIRED)
 target_link_libraries(renza_vision_image PUBLIC m Threads::Threads)
 
 find_package(CUDAToolkit REQUIRED)
-add_library(renza_vision STATIC EXCLUDE_FROM_ALL vision/encoder.c vision/encoder_cuda.cu)
+add_library(renza_vision STATIC EXCLUDE_FROM_ALL vision/encoder.c vision/encoder_cuda.cu
+    vision/mistral5.c vision/mistral5_cuda.cu)
 target_include_directories(renza_vision PUBLIC vision/include)
 # ds4's nvcc flags for its CUDA objects.
 target_compile_options(renza_vision PRIVATE
@@ -86,6 +90,13 @@ target_link_libraries(renza_vision PUBLIC renza_vision_image renza_text CUDA::cu
 add_executable(renza-vision EXCLUDE_FROM_ALL vision/renza-vision.c)
 target_compile_options(renza-vision PRIVATE ${RENZA_C_FLAGS})
 target_link_libraries(renza-vision PRIVATE renza_vision)
+
+add_test(NAME renza-vision-build
+    COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target renza-vision)
+set_tests_properties(renza-vision-build PROPERTIES FIXTURES_SETUP renza_vision_cli)
+add_test(NAME renza-vision-mistral5
+    COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/vision/test/mistral5.py" $<TARGET_FILE:renza-vision>)
+set_tests_properties(renza-vision-mistral5 PROPERTIES FIXTURES_REQUIRED renza_vision_cli)
 
 add_executable(renza-vision-image-tests vision/test/image_test.c)
 target_compile_options(renza-vision-image-tests PRIVATE ${RENZA_C_FLAGS})
@@ -164,6 +175,12 @@ target_compile_features(renza_dsv41_adapter PUBLIC cxx_std_20)
 target_compile_options(renza_dsv41_adapter PRIVATE -Wall -Wextra)
 target_link_libraries(renza_dsv41_adapter PUBLIC renza_text renza_vision_image)
 
+add_library(renza_ncx_adapter OBJECT engine/ncx_adapter.cpp)
+target_compile_features(renza_ncx_adapter PUBLIC cxx_std_20)
+target_include_directories(renza_ncx_adapter PUBLIC vision/include)
+target_compile_options(renza_ncx_adapter PRIVATE -Wall -Wextra)
+target_link_libraries(renza_ncx_adapter PUBLIC renza_text)
+
 add_library(renza_engine_cuda STATIC EXCLUDE_FROM_ALL
     engine/renza_engine.c engine/renza_common.c engine/strata_adapter.cpp)
 target_include_directories(renza_engine_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engine)
@@ -171,7 +188,7 @@ target_compile_features(renza_engine_cuda PRIVATE cxx_std_20)
 target_compile_options(renza_engine_cuda PRIVATE
     "$<$<COMPILE_LANGUAGE:C>:${RENZA_C_FLAGS}>" $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
 target_link_libraries(renza_engine_cuda PUBLIC strata_serve renza_strata_dsv41 renza_text renza_vision
-    PRIVATE renza_dsv41_adapter)
+    PRIVATE renza_dsv41_adapter renza_ncx_adapter renza_strata_ncx)
 
 add_executable(renza-engine EXCLUDE_FROM_ALL engine/serve/serve_main.c)
 target_compile_options(renza-engine PRIVATE ${RENZA_C_FLAGS})
@@ -217,15 +234,22 @@ target_compile_options(renza-dsv41-adapter-tests PRIVATE
 target_link_libraries(renza-dsv41-adapter-tests PRIVATE renza_dsv41_adapter_cpu)
 add_test(NAME renza-dsv41-adapter-tests COMMAND renza-dsv41-adapter-tests)
 
+add_executable(renza-ncx-adapter-tests engine/ncx_adapter_test.cpp engine/renza_common.c)
+target_compile_definitions(renza-ncx-adapter-tests PRIVATE RENZA_NCX_ADAPTER_TEST_MAIN)
+target_compile_options(renza-ncx-adapter-tests PRIVATE
+    "$<$<COMPILE_LANGUAGE:C>:${RENZA_C_FLAGS}>" $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
+target_link_libraries(renza-ncx-adapter-tests PRIVATE renza_ncx_adapter)
+add_test(NAME renza-ncx-adapter-tests COMMAND renza-ncx-adapter-tests)
+
 # The adapter over a fake of Strata's engine API (no CUDA); it reads the tokenizer from the native GGUF.
-add_executable(renza-adapter-tests engine/strata_adapter_test.cpp engine/dsv41_adapter_test.cpp
+add_executable(renza-adapter-tests engine/strata_adapter_test.cpp engine/dsv41_adapter_test.cpp engine/ncx_adapter_test.cpp
     engine/renza_engine.c engine/renza_common.c engine/strata_adapter.cpp)
 target_include_directories(renza-adapter-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engine
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/strata/include ${CMAKE_CURRENT_SOURCE_DIR}/vision/include)
 target_compile_features(renza-adapter-tests PRIVATE cxx_std_20)
 target_compile_options(renza-adapter-tests PRIVATE
     "$<$<COMPILE_LANGUAGE:C>:${RENZA_C_FLAGS}>" $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>)
-target_link_libraries(renza-adapter-tests PRIVATE renza_dsv41_adapter_cpu)
+target_link_libraries(renza-adapter-tests PRIVATE renza_dsv41_adapter_cpu renza_ncx_adapter)
 target_link_options(renza-adapter-tests PRIVATE
     -Wl,--wrap=renza_engine_text_open_qwen4 -Wl,--wrap=renza_engine_text_close)
 add_test(NAME renza-adapter-tests COMMAND renza-adapter-tests "${RENZA_TOKENIZER_GGUF}")

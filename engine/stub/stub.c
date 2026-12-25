@@ -31,7 +31,10 @@ int renza_engine_open(renza_engine **out, const renza_engine_options *opt,
         renza_set_err(err, errlen, "missing native GGUF path or engine output");
         return RENZA_ERROR;
     }
-    renza_engine_text *text = renza_engine_text_open_qwen4(opt->native_gguf, err, errlen);
+    const renza_model_family family = renza_engine_gguf_family(opt->native_gguf);
+    renza_engine_text *text = family == RENZA_MODEL_MISTRAL5 ?
+        renza_engine_text_open(opt->native_gguf, err, errlen) :
+        renza_engine_text_open_qwen4(opt->native_gguf, err, errlen);
     if (!text) return RENZA_ERROR;
     stub_engine *b = renza_xcalloc(1, sizeof(*b));
     b->embd_dim = renza_engine_text_arch_u32(text, "embedding_length");
@@ -39,7 +42,8 @@ int renza_engine_open(renza_engine **out, const renza_engine_options *opt,
     b->prefill_chunk = opt->prefill_chunk > 0 ? opt->prefill_chunk : 0;
     b->spec = opt->spec > 0 ? opt->spec : 1;
     renza_engine *e = renza_xcalloc(1, sizeof(*e));
-    *e = (renza_engine){RENZA_MODEL_QWEN4, RENZA_MODEL_ID_QWEN4, text, b};
+    const int id = family == RENZA_MODEL_MISTRAL5 ? RENZA_MODEL_ID_MISTRAL5_NANO : RENZA_MODEL_ID_QWEN4;
+    *e = (renza_engine){family, id, text, b};
     *out = e;
     return RENZA_OK;
 }

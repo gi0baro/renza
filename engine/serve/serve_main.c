@@ -715,8 +715,9 @@ int main(int argc, char **argv) {
     options_from_args(argc, argv, &opt, extra, &n_extra);
     opt.extra_args = extra;
     opt.n_extra_args = n_extra;
-    if (opt.native_gguf && renza_engine_gguf_family(opt.native_gguf) == RENZA_MODEL_DEEPSEEK41) {
-        fprintf(stderr, "renza-engine serves Strata models only\n");
+    const renza_model_family family = opt.native_gguf ? renza_engine_gguf_family(opt.native_gguf) : 0;
+    if (family == RENZA_MODEL_DEEPSEEK41 || family == RENZA_MODEL_MISTRAL5) {
+        fprintf(stderr, "renza-engine serves Qwen models only\n");
         free(extra);
         return EXIT_FAILURE;
     }

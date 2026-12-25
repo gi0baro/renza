@@ -228,6 +228,10 @@ ds4_think_mode ds4_think_mode_for_context(ds4_think_mode mode, int ctx_size) {
                                                         g_model_family);
 }
 
+const char *ds4_mistral5_settings(ds4_think_mode mode) {
+    return renza_think_effort_text((renza_think_mode)mode, RENZA_MODEL_MISTRAL5);
+}
+
 const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode) {
     return renza_think_effort_text((renza_think_mode)mode, RENZA_MODEL_QWEN4);
 }
@@ -308,6 +312,10 @@ int ds4_engine_model_id(ds4_engine *e) {
 
 const char *ds4_engine_model_name(ds4_engine *e) {
     return e ? renza_engine_model_name(e->engine) : NULL_ENGINE_MODEL_NAME;
+}
+
+bool ds4_engine_is_mistral5(ds4_engine *e) {
+    return e && renza_engine_model_family(e->engine) == RENZA_MODEL_MISTRAL5;
 }
 
 bool ds4_engine_is_qwen4(ds4_engine *e) {

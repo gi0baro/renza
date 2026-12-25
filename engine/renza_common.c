@@ -146,15 +146,23 @@ uint32_t renza_think_max_min_context(void) {
 
 renza_think_mode renza_think_mode_for_context(renza_think_mode mode, int ctx_size,
                                               renza_model_family family) {
-    if (family != RENZA_MODEL_DEEPSEEK41 &&
+    if (family != RENZA_MODEL_DEEPSEEK41 && family != RENZA_MODEL_MISTRAL5 &&
         mode == RENZA_THINK_MAX && (uint32_t)(ctx_size > 0 ? ctx_size : 0) < THINK_MAX_MIN_CONTEXT) {
         return RENZA_THINK_HIGH;
     }
     return mode;
 }
 
-/* The official template's default effort is xhigh; medium adds no text. */
 const char *renza_think_effort_text(renza_think_mode mode, renza_model_family family) {
+    /* Tekken v15 writes settings once, after the system message and tools,
+     * before the first [INST]. Keep the JSON spacing used by mistral-common. */
+    if (family == RENZA_MODEL_MISTRAL5) {
+        if (!renza_think_mode_enabled(mode)) return NULL;
+        if (mode == RENZA_THINK_LOW) return "{\"reasoning_effort\": \"low\"}";
+        if (mode == RENZA_THINK_MAX) return "{\"reasoning_effort\": \"max\"}";
+        return "{\"reasoning_effort\": \"high\"}";
+    }
+    /* The official template's default effort is xhigh; medium adds no text. */
     if (family != RENZA_MODEL_QWEN4) return NULL;
     switch (mode) {
     case RENZA_THINK_HIGH:
