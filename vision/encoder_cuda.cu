@@ -28,12 +28,13 @@ const uint64_t WEIGHT_COPY_CHUNK = 64ull * 1024ull * 1024ull;
 struct gpu_state {
     bool open;
     cublasHandle_t cublas;
-    char *weights;  /* the file's bytes [data_pos, size) */
+    uint8_t *pinned;  /* the file's bytes [data_pos, size) */
+    uint32_t max_patches;
+    char *weights;
     uint64_t data_pos, size;
     void *tmp;
     uint64_t tmp_bytes;
-    gpu_tensor buf[VIS_BUFFERS];
-    uint32_t buf_patches;
+    const char *sync_error;
     char error[256];
 };
 
@@ -59,24 +60,10 @@ int cublas_ok(cublasStatus_t st, const char *what) {
 cudaStream_t cuda_decode_stream(void) { return (cudaStream_t)0; }
 cublasHandle_t cuda_cublas_for_tier(int) { return g.cublas; }
 
-/* One scratch slab, grown on demand and kept. */
 void *cuda_tmp_alloc(uint64_t bytes, const char *what) {
-    if (bytes == 0) return NULL;
-    if (g.tmp_bytes >= bytes) return g.tmp;
-    if (g.tmp) {
-        if (!cuda_ok(cudaDeviceSynchronize(), "synchronize CUDA scratch growth")) return NULL;
-        (void)cudaFree(g.tmp);
-        g.tmp = NULL;
-        g.tmp_bytes = 0;
-    }
-    void *ptr = NULL;
-    if (!cuda_ok(cudaMalloc(&ptr, (size_t)bytes), what)) {
-        (void)cudaGetLastError();
-        return NULL;
-    }
-    g.tmp = ptr;
-    g.tmp_bytes = bytes;
-    return g.tmp;
+    if (bytes <= g.tmp_bytes) return g.tmp;
+    gpu_error("%s: %s", what, "vision scratch too small");
+    return NULL;
 }
 
 int gpu_tensor_write(gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes) {
@@ -92,7 +79,11 @@ int gpu_tensor_read(const gpu_tensor *tensor, uint64_t offset, void *data, uint6
 }
 
 /* ds4's DS4_CUDA_END_STREAM_SYNC variant: it does not wait for other streams in the process. */
-int gpu_end_commands(void) { return cuda_ok(cudaStreamSynchronize(0), "end commands stream"); }
+int gpu_end_commands(void) {
+    const cudaError_t status = cudaStreamSynchronize(0);
+    g.sync_error = status == cudaSuccess ? NULL : cudaGetErrorString(status);
+    return cuda_ok(status, "end commands stream");
+}
 
 } // namespace
 
@@ -111,7 +102,7 @@ static uint64_t row_bytes(uint32_t type, uint64_t n) {
     }
 }
 
-/* off is a file offset; every tensor is resident from open. */
+/* off is a file offset; the loan starts at the first tensor. */
 static const char *weight(uint64_t off, uint64_t bytes) {
     if (!g.weights || !bytes || off < g.data_pos || off > g.size || bytes > g.size - off) return NULL;
     return g.weights + (off - g.data_pos);
@@ -226,10 +217,18 @@ __global__ void dense_rescale2(float *out, const float *xs, const float *ws,
     }
 }
 
+static unsigned q8_tile(unsigned K, unsigned M) {
+    const unsigned bound = (unsigned)std::max(UINT64_C(1),(UINT64_C(32)<<20)/((uint64_t)K*4));
+    return std::min(M,bound >= 64 ? bound/64*64 : bound);
+}
+
+static unsigned dense_tile(unsigned K, unsigned M) {
+    return std::min(M, (unsigned)std::max(UINT64_C(1), (UINT64_C(64)*1024*1024)/((uint64_t)K*4)));
+}
+
 static int dense_q8_blas(float *out, const float *x, const char *w,
         unsigned T, unsigned K, unsigned M) {
-    const unsigned bound = (unsigned)std::max(UINT64_C(1),(UINT64_C(32)<<20)/((uint64_t)K*4));
-    const unsigned tile = std::min(M,bound >= 64 ? bound/64*64 : bound);
+    const unsigned tile = q8_tile(K, M);
     const uint64_t xn = (uint64_t)T*K, wn = (uint64_t)tile*K;
     __half *xh = (__half *)cuda_tmp_alloc((xn+wn+T+tile)*4,"Qwen Q8 projection scratch");
     if (!xh) return 0;
@@ -262,7 +261,7 @@ static int dense_q8_blas(float *out, const float *x, const char *w,
  * of each projection. cuBLAS uses FP32 math, including FP32 activations. */
 static int dense_blas(float *out, const float *x, const char *w,
         unsigned type, unsigned T, unsigned K, unsigned M) {
-    const unsigned tile = std::min(M, (unsigned)std::max(UINT64_C(1), (UINT64_C(64)*1024*1024)/((uint64_t)K*4)));
+    const unsigned tile = dense_tile(K, M);
     float *scratch = type ? (float *)cuda_tmp_alloc((uint64_t)tile*K*4, "Qwen dense FP32 tile") : NULL;
     if (type && !scratch) return 0;
     const uint64_t rb = row_bytes(type,K);
@@ -405,8 +404,32 @@ static int dense_mm_tensor(gpu_tensor *out, const gpu_tensor *x, uint64_t off, u
     return dense_blas((float *)out->ptr,(const float *)x->ptr,w,type,T,K,M);
 }
 
-/* ds4 allocates these per encode; here they are kept, sized for the largest
- * image so far (from open: the largest the token limit allows). */
+/* The projections reuse one slab on stream 0. F16 packs hi/lo and scales,
+ * Q8 also packs a weight tile, BF16 unpacks a tile to FP32. */
+static uint64_t scratch_bytes(uint32_t N, const renza_qwen4_vision_weights *w) {
+    using namespace qwen4_cuda;
+    const unsigned E = w->n_embd, FF = w->n_ff, ME = E*w->n_merge*w->n_merge;
+    const unsigned merged = N/(w->n_merge*w->n_merge);
+    uint64_t peak = 0;
+    auto mm = [&](unsigned type, unsigned T, unsigned K, unsigned M) {
+        uint64_t floats = 0;
+        if (type == 1) floats = (uint64_t)T*(K+1);
+        else if (type == 8) floats = ((uint64_t)T+q8_tile(K,M))*(K+1);
+        else if (type) floats = (uint64_t)dense_tile(K,M)*K;
+        peak = std::max(peak, floats*4);
+    };
+    mm(w->patch_type, N, 3*w->n_patch*w->n_patch, E);
+    for (const auto &l : w->layer) {
+        mm(l.qkv_type, N, E, 3*E);
+        mm(l.out_type, N, E, E);
+        mm(l.up_type, N, E, FF);
+        mm(l.down_type, N, FF, E);
+    }
+    mm(w->mm0_type, merged, ME, ME);
+    mm(w->mm2_type, merged, ME, w->n_out);
+    return peak;
+}
+
 static void buffer_floats(uint32_t N, const renza_qwen4_vision_weights *w, uint64_t n[VIS_BUFFERS]) {
     const uint64_t E = w->n_embd, FF = w->n_ff, P = w->n_patch, M = w->n_merge, O = w->n_out;
     const uint64_t IP = 3*P*P, ME = E*M*M, merged = N/(M*M);
@@ -414,49 +437,27 @@ static void buffer_floats(uint32_t N, const renza_qwen4_vision_weights *w, uint6
         N*IP, N*E, N*E, N*E, N*E, N*E, N*3*E, N*E, N*E, N*E, N*E, N*FF, merged*ME, merged*O,
     };
     memcpy(n, sizes, sizeof(sizes));
+    /* For CLI limits above FF patches, preserve the original attention
+     * GEMM tile without reserving the rest of the maximum-size FFN. */
+    const uint64_t tile = std::min<uint64_t>(N, g.max_patches*FF/N);
+    n[11] = std::max(n[11], N*tile);
 }
 
-static void free_buffers(void) {
-    for (unsigned i = 0; i < VIS_BUFFERS; i++) {
-        if (g.buf[i].ptr) (void)cudaFree(g.buf[i].ptr);
-        g.buf[i].ptr = NULL;
-        g.buf[i].bytes = 0;
-    }
-    g.buf_patches = 0;
-}
+static uint64_t aligned(uint64_t bytes) { return (bytes + 255) & ~UINT64_C(255); }
 
-static int ensure_buffers(uint32_t N, const renza_qwen4_vision_weights *w) {
-    if (N <= g.buf_patches) return 1;
-    free_buffers();
-    uint64_t n[VIS_BUFFERS];
-    buffer_floats(N, w, n);
-    for (unsigned i = 0; i < VIS_BUFFERS; i++) {
-        if (!cuda_ok(cudaMalloc(&g.buf[i].ptr, (size_t)(n[i]*4)), "vision buffer alloc")) {
-            g.buf[i].ptr = NULL;
-            free_buffers();
-            return 0;
-        }
-        g.buf[i].bytes = n[i]*4;
-    }
-    g.buf_patches = N;
-    return 1;
-}
-
-static int vision_encode(float *out, const float *patches, const float *pos_embed,
+static int vision_encode(gpu_tensor buf[VIS_BUFFERS], const float *patches, const float *pos_embed,
         uint32_t N, uint32_t grid_w, const renza_qwen4_vision_weights *w) {
     using namespace qwen4_cuda;
-    if (!g.open || !out || !patches || !pos_embed || !w || !N || N > 65535) return 0;
     const unsigned E = w->n_embd, FF = w->n_ff, H = w->n_head, D = H ? E/H : 0;
     const unsigned P = w->n_patch, M = w->n_merge, O = w->n_out;
     if (M != 2 || !grid_w || grid_w%M || N%grid_w || (N/grid_w)%M ||
-        (D != 64 && D != 72) || H*D != E || !FF || !O || !P || P > 32 || E%32) return 0;
+        (D != 64 && D != 72) || H*D != E || !P || P > 32 || E%32) return 0;
     const unsigned IP = 3*P*P, ME = E*M*M, merged = N/(M*M);
-    if (!ensure_buffers(N, w)) return 0;
-    gpu_tensor *patch = &g.buf[0], *a0 = &g.buf[1], *a1 = &g.buf[2];
-    gpu_tensor *pos = &g.buf[3], *x = &g.buf[4], *tmp = &g.buf[5];
-    gpu_tensor *qkv = &g.buf[6], *q = &g.buf[7], *k = &g.buf[8];
-    gpu_tensor *v = &g.buf[9], *attn = &g.buf[10], *ffn = &g.buf[11];
-    gpu_tensor *m0 = &g.buf[12], *res = &g.buf[13];
+    gpu_tensor *patch = &buf[0], *a0 = &buf[1], *a1 = &buf[2];
+    gpu_tensor *pos = &buf[3], *x = &buf[4], *tmp = &buf[5];
+    gpu_tensor *qkv = &buf[6], *q = &buf[7], *k = &buf[8];
+    gpu_tensor *v = &buf[9], *attn = &buf[10], *ffn = &buf[11];
+    gpu_tensor *m0 = &buf[12], *res = &buf[13];
     bool ok = true;
     auto ptr = [](gpu_tensor *t) { return (float *)t->ptr; };
     auto wf = [&](uint64_t off, unsigned n) { return (const float *)weight(off,(uint64_t)n*4); };
@@ -504,8 +505,6 @@ static int vision_encode(float *out, const float *patches, const float *pos_embe
              add(m0,NULL,w->mm0_b,merged,ME,1) && mm(res,m0,w->mm2_w,w->mm2_type,merged,ME,O) &&
              add(res,NULL,w->mm2_b,merged,O,2);
     } while (false);
-    if (!gpu_end_commands()) ok = false;
-    if (ok) ok = gpu_tensor_read(res,0,out,(uint64_t)merged*O*4);
     return ok;
 }
 
@@ -514,57 +513,100 @@ static void take_error(char *err, size_t errlen, const char *fallback) {
 }
 
 static void release(void) {
-    free_buffers();
-    if (g.tmp) (void)cudaFree(g.tmp);
-    if (g.weights) (void)cudaFree(g.weights);
+    if (g.pinned) (void)cudaFreeHost(g.pinned);
     if (g.cublas) (void)cublasDestroy(g.cublas);
     memset(&g, 0, sizeof(g));
 }
 
-static int upload_weights(const uint8_t *file, uint64_t data_pos, uint64_t size) {
-    const uint64_t bytes = size - data_pos;
-    void *device = NULL;
-    if (!cuda_ok(cudaMalloc(&device, (size_t)bytes), "vision weights alloc")) return 0;
-    g.weights = (char *)device;
-    g.data_pos = data_pos;
-    g.size = size;
+static int upload_weights(void) {
+    const uint64_t bytes = g.size - g.data_pos;
     for (uint64_t copied = 0; copied < bytes; copied += WEIGHT_COPY_CHUNK) {
         const uint64_t n = std::min(WEIGHT_COPY_CHUNK, bytes - copied);
-        if (!cuda_ok(cudaMemcpy(g.weights + copied, file + data_pos + copied, (size_t)n,
+        if (!cuda_ok(cudaMemcpy(g.weights + copied, g.pinned + copied, (size_t)n,
                                 cudaMemcpyHostToDevice), "vision weights copy")) return 0;
     }
     return 1;
 }
 
-extern "C" int renza_vision_gpu_open(const uint8_t *file, uint64_t data_pos, uint64_t size,
-        const renza_qwen4_vision_weights *w, uint32_t max_patches, char *err, size_t errlen) {
+extern "C" const uint8_t *renza_vision_gpu_open(const uint8_t *file, uint64_t data_pos, uint64_t size,
+        uint32_t max_tokens, char *err, size_t errlen) {
     if (g.open) {
         if (err && errlen) snprintf(err, errlen, "a vision encoder is already open in this process");
-        return 0;
+        return NULL;
     }
     if (data_pos >= size) {
         if (err && errlen) snprintf(err, errlen, "the vision model has no tensor data");
-        return 0;
+        return NULL;
     }
     const bool ok = cuda_ok(cudaSetDevice(0), "set device") &&
                     cublas_ok(cublasCreate(&g.cublas), "create handle") &&
                     cublas_ok(cublasSetMathMode(g.cublas, CUBLAS_TF32_TENSOR_OP_MATH), "set math mode") &&
-                    upload_weights(file, data_pos, size) && ensure_buffers(max_patches, w);
+                    cuda_ok(cudaMallocHost((void **)&g.pinned, size - data_pos), "pin vision weights");
     if (!ok) {
         take_error(err, errlen, "vision encoder GPU setup failed");
         release();
-        return 0;
+        return NULL;
     }
+    memcpy(g.pinned, file + data_pos, size - data_pos);
+    g.data_pos = data_pos;
+    g.size = size;
+    g.max_patches = max_tokens * 4;
     g.open = true;
-    return 1;
+    return g.pinned;
 }
 
 extern "C" int renza_vision_gpu_encode(float *out, const float *patches, const float *pos_embed,
-        uint32_t N, uint32_t grid_w, const renza_qwen4_vision_weights *w, char *err, size_t errlen) {
+        uint32_t N, uint32_t grid_w, const renza_qwen4_vision_weights *w,
+        const renza_vision_lender *lender, char *err, size_t errlen) {
     g.error[0] = '\0';
-    if (vision_encode(out, patches, pos_embed, N, grid_w, w)) return 1;
-    take_error(err, errlen, "Qwen3.8 vision inference failed");
-    return 0;
+    if (!g.open || !out || !patches || !pos_embed || !w || !N || N > 65535 || !w->n_ff || !w->n_out) {
+        take_error(err, errlen, "Qwen3.8 vision inference failed");
+        return 0;
+    }
+    uint64_t n[VIS_BUFFERS];
+    buffer_floats(N, w, n);
+    uint64_t bytes = aligned(g.size - g.data_pos);
+    uint64_t offsets[VIS_BUFFERS];
+    for (unsigned i = 0; i < VIS_BUFFERS; i++) {
+        offsets[i] = bytes;
+        bytes += aligned(n[i]*4);
+    }
+    const uint64_t scratch = scratch_bytes(N, w);
+    const size_t total = bytes + scratch;
+    void *base = NULL;
+    if (lender) {
+        base = lender->borrow(lender->context, total);
+        if (!base) {
+            if (err && errlen) snprintf(err, errlen, "unable to borrow %zu bytes for Qwen vision", total);
+            return 0;
+        }
+    } else if (!cuda_ok(cudaMalloc(&base, total), "vision allocation")) {
+        take_error(err, errlen, "vision allocation failed");
+        return 0;
+    }
+
+    g.weights = (char *)base;
+    gpu_tensor buf[VIS_BUFFERS];
+    for (unsigned i = 0; i < VIS_BUFFERS; i++) buf[i] = {g.weights + offsets[i], n[i]*4};
+    g.tmp = g.weights + bytes;
+    g.tmp_bytes = scratch;
+    bool ok = upload_weights() && vision_encode(buf, patches, pos_embed, N, grid_w, w);
+    if (!gpu_end_commands()) ok = false;
+    if (ok && !gpu_tensor_read(&buf[13], 0, out, buf[13].bytes)) {
+        gpu_end_commands();
+        ok = false;
+    }
+    g.weights = NULL;
+    g.tmp = NULL;
+    g.tmp_bytes = 0;
+    if (lender) lender->release(lender->context, base, total);
+    else if (!cuda_ok(cudaFree(base), "free vision")) ok = false;
+    if (!ok) take_error(err, errlen, "Qwen3.8 vision inference failed");
+    return ok;
+}
+
+extern "C" const char *renza_vision_encoder_sync_error(void) {
+    return g.sync_error;
 }
 
 extern "C" void renza_vision_gpu_close(void) {

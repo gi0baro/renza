@@ -1359,7 +1359,11 @@ struct EngineState {
     void tr(const char* what, long long a = -1, long long b = -1);
     // between windows: `drain` finishes the round in flight and starts none; `count` false moves it on without
     // counting a window.  False when a copy failed.
-    bool adapt_tick(bool drain, bool count = true);
+    bool adapt_tick(bool drain, bool count = true, bool* uploads_ok = nullptr);
+    bool mark_lent(PfPart& p, int32_t first);
+    bool refill_issue(PfPart& p, std::string& e);
+    bool refill_wait(PfPart& p, std::string& e);
+    bool refill_one(PfPart& p, std::string& e);
     DecSnap dec_snap() const;
     void report_progress(int64_t done);
     bool stop_requested() const;
@@ -1464,6 +1468,8 @@ struct EngineState {
     std::function<int64_t(const PfPart&, int64_t)> part_slots;
     std::function<uint64_t(const PfPart&, int32_t)> part_bytes;
     std::vector<PfPart> pf_parts;
+    PfPart vision_loan;
+    std::optional<strata::core::OnDevice> vision_device;
     std::function<int()> init_prompt_paths;
     int32_t* d_hist = nullptr;
     std::vector<int32_t> hist_stage;
@@ -1540,7 +1546,7 @@ struct EngineState {
     bool aov = false;
     int64_t aov_flips = 0;
     std::function<cudaError_t()> res_upload;
-    std::function<void(bool)> apply_pending;
+    std::function<bool(bool)> apply_pending;
     int32_t* res_pairs = nullptr;
     std::function<bool(std::string&)> res_sync;
     PreLaunchOff pre_launch_off;
@@ -1572,7 +1578,7 @@ struct EngineState {
     std::function<void()> a_copy_in;
     std::function<void()> a_post_batch;
     std::function<bool(bool)> a_ready;
-    std::function<void()> adapt_quiesce;
+    std::function<bool()> adapt_quiesce;
     std::function<void(const char*)> save_profile;
     bool trace = false;
     std::string info;   // the INFO line's fields
@@ -4770,9 +4776,9 @@ int EngineState::serve_setup() {
         return d_res != nullptr ? res_put(d_res) : cudaSuccess;
     };
     apply_pending = [this](bool wait) {
-        if (pending.empty()) return;
-        if (wait) cudaEventSynchronize(adapt_ev);
-        else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
+        if (pending.empty()) return true;
+        const cudaError_t status = wait ? cudaEventSynchronize(adapt_ev) : cudaEventQuery(adapt_ev);
+        if (!wait && status != cudaSuccess) return false;
         unpin_blobs(pin_live);
         src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
         for (const auto& [i, slot] : pending) {
@@ -4791,7 +4797,9 @@ int EngineState::serve_setup() {
         if (res_upload() == cudaSuccess) {   // the whole table: the hook has nothing left
             drive.d.res_dirty = false;
             drive.d.res_dirty_idx.clear();
+            return status == cudaSuccess;
         }
+        return false;
     };
     // Where the tier does not wait for its copies (STRATA_ADAPT_NOWAIT=1, STRATA_ADAPT_LAG > 1), its evictions reach
     // the device's tables before the next window: adapt() marks them non-resident at once, apply_pending uploads
@@ -5145,13 +5153,14 @@ int EngineState::serve_setup() {
     // tier's swaps have landed AND the asynchronous round in flight is finished - a swap still copying could write a
     // slot the K/V is lent.  A failed refill is surfaced as ERR at the next tick (a_err).
     adapt_quiesce = [this] {
-        cudaDeviceSynchronize();
-        apply_pending(true);
-        if (!adapt_tick(true)) {   // a failed round still has copies in flight: they land before any slot moves
+        bool ok = cudaDeviceSynchronize() == cudaSuccess;
+        if (!apply_pending(true)) ok = false;
+        if (!adapt_tick(true, true, &ok)) {   // a failed round still has copies in flight: they land before any slot moves
             a_err = true;
             if (ajob) ajob->wait();
             cudaDeviceSynchronize();
         }
+        return ok && !a_err.load();
     };
     // #477: write the learned profile (between requests and at QUIT: a prompt's lent slots are back by then).
     // A swap still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
@@ -5270,7 +5279,7 @@ void EngineState::tr(const char* what, long long a, long long b) {
     std::fflush(stderr);
 }
 
-bool EngineState::adapt_tick(bool drain, bool count) {
+bool EngineState::adapt_tick(bool drain, bool count, bool* uploads_ok) {
     if (!ajob) return true;
     if (!drain && count) ++a_win;   // one tick per window
     for (;;) {
@@ -5321,7 +5330,7 @@ bool EngineState::adapt_tick(bool drain, bool count) {
                 continue;
             }
             for (AHome& h : ahomes) h.used = false;
-            res_upload();
+            if (res_upload() != cudaSuccess && uploads_ok != nullptr) *uploads_ok = false;
             a_lo = a_hi = a_bi = 0;
             a_post_batch();
             astate = AState::SwapIn;
@@ -5336,7 +5345,7 @@ bool EngineState::adapt_tick(bool drain, bool count) {
                 host_res[(size_t) w.layer * g.n_expert + w.in] = w.slot;
                 srcp->release(w.layer, w.in);
             }
-            res_upload();
+            if (res_upload() != cudaSuccess && uploads_ok != nullptr) *uploads_ok = false;
             a_swapped += (int64_t) (a_hi - a_lo);
             if (a_bi < aswaps.size()) {   // the arena's cap: the next batch goes now
                 for (AHome& h : ahomes) h.used = false;
@@ -5393,6 +5402,52 @@ int EngineState::die(std::string message) {
     session_error = std::move(message);
     busy_scope.reset();
     return kDead;
+}
+
+bool EngineState::mark_lent(PfPart& p, int32_t first) {
+    bool any = false;
+    for (int64_t l = p.lb; l < p.le; ++l)              // THIS participant's layers only
+        for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+            const size_t i = (size_t) (l * g.n_expert + ex);
+            if (host_res[i] >= first) {
+                p.lent.emplace_back((int32_t) i, host_res[i]);
+                host_res[i] = strata::core::kNotResident;
+                any = true;
+            }
+        }
+    return any;
+}
+
+// Every participant gives its loan back here: the rows it lent are refilled into the SAME slots from
+// the arena, the residency table is restored, and one upload puts it on every device.  A stage refills
+// through its own cache and its own device - a slot refilled into the wrong cache would leave that
+// stage's cache holding an expert it does not own, which is silent and produces plausible tokens.
+bool EngineState::refill_issue(PfPart& p, std::string& e) {
+    tr("refill start", (long long) p.lent.size());
+    const strata::core::OnDevice on(p.dev);
+    for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
+        const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
+        const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
+        if (b == nullptr || !(refill_blocking() ? p.cache->fill_slot_blocking(slot, b, e, nb)
+                                                : p.cache->fill_slot_queued(slot, b, e, nb)))
+            return false;
+        if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
+        host_res[(size_t) i] = slot;
+    }
+    return true;
+}
+
+bool EngineState::refill_wait(PfPart& p, std::string& e) {
+    const strata::core::OnDevice on(p.dev);
+    if (!p.cache->sync_queued(e)) return false;
+    p.lent.clear();
+    p.lent_chunk = 0;
+    return true;
+}
+
+bool EngineState::refill_one(PfPart& p, std::string& e) {
+    if (p.lent.empty()) return true;
+    return refill_issue(p, e) && refill_wait(p, e);
 }
 
 int EngineState::sync_request(const int32_t* tokens, int64_t n, const ImageSpan* images, size_t image_count) {
@@ -5713,35 +5768,6 @@ int EngineState::sync_request(const int32_t* tokens, int64_t n, const ImageSpan*
     };
     // the batched path's slots are lent just before its first run and given back (refilled) before a window
     // reads - so the windows always see the whole expert cache - or once the prompt is read
-    // Every participant gives its loan back here: the rows it lent are refilled into the SAME slots from
-    // the arena, the residency table is restored, and one upload puts it on every device.  A stage refills
-    // through its own cache and its own device - a slot refilled into the wrong cache would leave that
-    // stage's cache holding an expert it does not own, which is silent and produces plausible tokens.
-    auto refill_issue = [&](PfPart& p, std::string& e) -> bool {
-        tr("refill start", (long long) p.lent.size());
-        const strata::core::OnDevice on(p.dev);
-        for (const auto& [i, slot] : p.lent) {   // D-4: queued, one wait (STRATA_REFILL_BLOCKING=1: each)
-            const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
-            const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
-            if (b == nullptr || !(refill_blocking() ? p.cache->fill_slot_blocking(slot, b, e, nb)
-                                                    : p.cache->fill_slot_queued(slot, b, e, nb)))
-                return false;
-            if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
-            host_res[(size_t) i] = slot;
-        }
-        return true;
-    };
-    auto refill_wait = [&](PfPart& p, std::string& e) -> bool {
-        const strata::core::OnDevice on(p.dev);
-        if (!p.cache->sync_queued(e)) return false;
-        p.lent.clear();
-        p.lent_chunk = 0;
-        return true;
-    };
-    auto refill_one = [&](PfPart& p, std::string& e) -> bool {
-        if (p.lent.empty()) return true;
-        return refill_issue(p, e) && refill_wait(p, e);
-    };
     // #340: with several stages every stage's copies go out first (each card on its own link), then each is
     // waited for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
     auto refill = [&](std::string& e) -> bool {
@@ -5824,15 +5850,7 @@ int EngineState::sync_request(const int32_t* tokens, int64_t n, const ImageSpan*
                 if (!p.sp->relayout(want_p, p.cache->device_slot(first), part_bytes(p, first), e)) return false;
                 p.first_now = first;
             }
-            for (int64_t l = p.lb; l < p.le; ++l)              // THIS participant's layers only
-                for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                    const size_t i = (size_t) (l * g.n_expert + ex);
-                    if (host_res[i] >= first) {
-                        p.lent.emplace_back((int32_t) i, host_res[i]);
-                        host_res[i] = strata::core::kNotResident;
-                        any = true;
-                    }
-                }
+            if (mark_lent(p, first)) any = true;
             p.lent_chunk = want_p;
         }
         if (any) res_upload();
@@ -6984,6 +7002,58 @@ std::unique_ptr<Session> Engine::create_session(int64_t ctx, std::string& error)
     state_->s.session_ctx = ctx;
     session_ = session.get();
     return session;
+}
+
+void* Engine::lend_vision(size_t bytes, std::string& error) {
+    if (!state_ || dead()) {
+        error = dead() ? dead_message() : "the engine is closed";
+        return nullptr;
+    }
+    EngineState& s = state_->s;
+    if (!s.pf_borrow || s.d_res == nullptr) {
+        error = "Qwen vision needs a profiled expert cache with prefill borrowing enabled";
+        return nullptr;
+    }
+    const int64_t need = s.cache_slots_for(s.xcache, bytes);
+    const int64_t first = s.xcache.slots() - need;
+    if (need <= 0 || first < 128) {
+        error = "the expert cache cannot lend " + std::to_string(bytes) + " bytes for Qwen vision";
+        return nullptr;
+    }
+
+    // The picture can arrive on a different thread from the one running the open request.
+    s.vision_device.emplace(0);
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess || device != 0) {
+        s.vision_device.reset();
+        error = "cannot select CUDA0 for Qwen vision";
+        return nullptr;
+    }
+    if (!s.adapt_quiesce()) {
+        s.die("draining the adaptive tier for Qwen vision failed");
+    } else {
+        s.vision_loan.cache = &s.xcache;
+        s.vision_loan.le = s.g.n_layers;
+        s.mark_lent(s.vision_loan, (int32_t) first);
+        const cudaError_t status = s.res_upload();
+        if (status == cudaSuccess) return s.xcache.device_slot((int32_t) first);
+        s.die(std::string("publishing the Qwen vision loan failed: ") + cudaGetErrorString(status));
+    }
+    s.vision_device.reset();
+    error = dead_message();
+    return nullptr;
+}
+
+void Engine::release_vision(const char* sync_error) {
+    EngineState& s = state_->s;
+    std::string why;
+    if (sync_error != nullptr)
+        s.die(std::string("synchronizing Qwen vision failed: ") + sync_error);
+    else if (!s.refill_one(s.vision_loan, why))
+        s.die(why.empty() ? "no host expert for a Qwen vision slot" : "refilling a Qwen vision slot failed: " + why);
+    else if (const cudaError_t status = s.res_upload(); status != cudaSuccess)
+        s.die(std::string("publishing the Qwen vision refill failed: ") + cudaGetErrorString(status));
+    s.vision_device.reset();
 }
 
 int Engine::close() {

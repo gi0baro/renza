@@ -137,6 +137,11 @@ public:
     // The engine's one session, for prompts plus generation of up to ctx tokens (1 <= ctx <= max_context).
     // nullptr with `error` set while another session exists, for a ctx out of range, or on a dead engine.
     std::unique_ptr<Session> create_session(int64_t ctx, std::string& error);
+    // Between session calls, even with a request open. On success keep CUDA0 current until
+    // release_vision on the same thread. A failed synchronization or restoration kills the engine.
+    void* lend_vision(size_t bytes, std::string& error);
+    void release_vision(const char* sync_error);
+
     // Finishes an open request, lands the adaptive tier's round in flight and writes --expert-profile-save's
     // profile, then destroys what open built; a live session is detached (its calls return kDead).  On a dead
     // engine it makes no CUDA call and frees only host memory (the rest is left to the process exit).  Returns

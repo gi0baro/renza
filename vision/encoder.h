@@ -3,8 +3,7 @@
 #ifndef RENZA_VISION_ENCODER_H
 #define RENZA_VISION_ENCODER_H
 
-#include <stddef.h>
-#include <stdint.h>
+#include "renza_vision.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,17 +26,15 @@ typedef struct {
     renza_qwen4_vision_layer_weights layer[RENZA_QWEN4_VISION_LAYERS];
 } renza_qwen4_vision_weights;
 
-/* The GPU state is process-wide: one open encoder at a time.  open copies
- * file[data_pos, size) (every tensor) to the device and sizes the work
- * buffers for max_patches.  All return 1 on success, 0 with a message. */
-int renza_vision_gpu_open(const uint8_t *file, uint64_t data_pos, uint64_t size,
-                          const renza_qwen4_vision_weights *w, uint32_t max_patches,
-                          char *err, size_t errlen);
+/* The GPU state is process-wide: one open encoder at a time. Returns
+ * the pinned copy of file[data_pos, size), valid until close, or NULL. */
+const uint8_t *renza_vision_gpu_open(const uint8_t *file, uint64_t data_pos, uint64_t size,
+                                     uint32_t max_tokens, char *err, size_t errlen);
 /* out gets [N / 4][n_out] floats; patches are [N][3 * P * P] and pos_embed
  * [N][n_embd], both in 2x2 merge-window order. */
 int renza_vision_gpu_encode(float *out, const float *patches, const float *pos_embed,
                             uint32_t N, uint32_t grid_w, const renza_qwen4_vision_weights *w,
-                            char *err, size_t errlen);
+                            const renza_vision_lender *lender, char *err, size_t errlen);
 void renza_vision_gpu_close(void);
 
 #ifdef __cplusplus

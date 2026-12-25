@@ -281,7 +281,7 @@ int strata_engine_open(renza_engine** out, const renza_engine_options* opt, char
     if (opt->mmproj != nullptr) {
         if (text == nullptr)
             return refuse_open(program::kExitUsage, "native_gguf (--native) is required", err, errlen);
-        // Reserve encoder VRAM before Strata sizes its expert cache.
+        // Let Strata plan with the cuBLAS handle and pinned host weights already in place.
         encoder = renza_vision_encoder_open(opt->mmproj, kVisionMaxTokens, err, errlen);
         if (encoder == nullptr) {
             renza_engine_text_close(text);
@@ -344,8 +344,30 @@ int strata_engine_vision_encode_memory(renza_engine* e, const uint8_t* encoded, 
         set_err(err, errlen, kNoEncoder);
         return RENZA_ERROR;
     }
+    struct Loan {
+        program::Engine& engine;
+        std::string error;
+    } loan{*backend(e)->engine, {}};
+    const renza_vision_lender lender{
+        &loan,
+        [](void* context, size_t bytes) {
+            Loan& l = *static_cast<Loan*>(context);
+            return l.engine.lend_vision(bytes, l.error);
+        },
+        [](void* context, void*, size_t) {
+            static_cast<Loan*>(context)->engine.release_vision(renza_vision_encoder_sync_error());
+        }};
     renza_vision_rows rows = {};
-    if (!renza_vision_encoder_encode(backend(e)->encoder, encoded, encoded_len, &rows, err, errlen)) return RENZA_ERROR;
+    const bool ok = renza_vision_encoder_encode(backend(e)->encoder, encoded, encoded_len, &lender, &rows, err, errlen);
+    if (loan.engine.dead()) {
+        renza_vision_rows_free(&rows);
+        set_err(err, errlen, loan.engine.dead_message());
+        return RENZA_ENGINE_DEAD;
+    }
+    if (!ok) {
+        if (!loan.error.empty()) set_err(err, errlen, loan.error);
+        return RENZA_ERROR;
+    }
     out->rows = rows.rows;
     out->token_count = rows.token_count;
     out->grid_width = rows.grid_width;

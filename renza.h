@@ -236,7 +236,8 @@ typedef struct {
 /* Decodes and encodes an image file held in memory (PNG or JPEG only).
  * Precondition: renza_engine_has_vision(e).  On RENZA_OK *out is a new
  * embedding the caller owns; otherwise *out is zeroed.  Errors: RENZA_ERROR
- * (no encoder, undecodable image), RENZA_ENGINE_DEAD. */
+ * (no encoder, undecodable image, insufficient lendable expert cache),
+ * RENZA_ENGINE_DEAD. Qwen needs an expert profile and prefill borrowing. */
 int renza_engine_vision_encode_memory(renza_engine *e, const uint8_t *encoded,
                                       size_t encoded_len, renza_vision_embedding *out,
                                       char *err, size_t errlen);

@@ -24,7 +24,7 @@ enum {
 
 struct renza_vision_encoder {
     renza_qwen4_vision_weights w;
-    float *pos_table;  /* v.position_embd.weight: [n_pos_side^2][n_embd] */
+    const float *pos_table;  /* v.position_embd.weight: [n_pos_side^2][n_embd] */
     uint32_t max_tokens;
 };
 
@@ -170,7 +170,8 @@ static void qwen4_vision_pos_embed(const float *table, uint32_t side, uint32_t n
 /* preprocess + encode one image; out gets malloc'd [tokens][n_out] embeddings */
 static int qwen4_vision_encode_image(const renza_vision_encoder *enc, const renza_image *image,
                                      uint32_t min_tokens, uint32_t max_tokens, float **out,
-                                     renza_image_patches *patches, char *error, size_t error_cap) {
+                                     renza_image_patches *patches, const renza_vision_lender *lender,
+                                     char *error, size_t error_cap) {
     const renza_qwen4_vision_weights *w = &enc->w;
     *out = NULL;
     if (!renza_image_preprocess_qwen4(patches, image, min_tokens, max_tokens, error, error_cap)) return 0;
@@ -186,7 +187,7 @@ static int qwen4_vision_encode_image(const renza_vision_encoder *enc, const renz
     qwen4_vision_pos_embed(enc->pos_table, w->n_pos_side, w->n_embd, patches->grid_height, patches->grid_width,
                            pos);
     int ok = renza_vision_gpu_encode(emb, patches->patches, pos, patches->patch_count, patches->grid_width, w,
-                                     error, error_cap);
+                                     lender, error, error_cap);
     free(pos);
     if (!ok) {
         free(emb);
@@ -196,8 +197,9 @@ static int qwen4_vision_encode_image(const renza_vision_encoder *enc, const renz
     return 1;
 }
 
-/* One encode of the largest image the token limit allows, so the scratch
- * and cuBLAS's own allocations are made at open too. */
+/* One encode of the largest image the token limit allows, in device memory
+ * of its own: what CUDA and cuBLAS allocate at first use and keep is then
+ * on the card before the engine sizes its expert cache. */
 static bool warm_up(const renza_vision_encoder *enc, char *err, size_t errlen) {
     const renza_qwen4_vision_weights *w = &enc->w;
     const uint32_t patches = enc->max_tokens * PATCHES_PER_TOKEN, grid_w = w->n_merge;
@@ -207,20 +209,11 @@ static bool warm_up(const renza_vision_encoder *enc, char *err, size_t errlen) {
     float *out = malloc((size_t)enc->max_tokens * w->n_out * sizeof(float));
     bool ok = in && pos && out;
     if (!ok) snprintf(err, errlen, "unable to allocate vision buffers");
-    if (ok) ok = renza_vision_gpu_encode(out, in, pos, patches, grid_w, w, err, errlen);
+    if (ok) ok = renza_vision_gpu_encode(out, in, pos, patches, grid_w, w, NULL, err, errlen);
     free(in);
     free(pos);
     free(out);
     return ok;
-}
-
-static bool copy_pos_table(renza_vision_encoder *enc, const renza_model *m) {
-    const renza_qwen4_vision_weights *w = &enc->w;
-    const size_t floats = (size_t)w->n_pos_side * w->n_pos_side * w->n_embd;
-    enc->pos_table = malloc(floats * sizeof(float));
-    if (!enc->pos_table) return false;
-    memcpy(enc->pos_table, m->map + w->pos_embd, floats * sizeof(float));
-    return true;
 }
 
 renza_vision_encoder *renza_vision_encoder_open(const char *mmproj_path, uint32_t max_tokens,
@@ -246,18 +239,18 @@ renza_vision_encoder *renza_vision_encoder_open(const char *mmproj_path, uint32_
         qwen4_vision_weights_bind(&b, &enc->w);
         ok = !b.failed;
     }
-    if (ok && !copy_pos_table(enc, &m)) {
-        snprintf(err, errlen, "unable to allocate the vision position table");
-        ok = false;
+    if (ok) {
+        const uint8_t *pinned = renza_vision_gpu_open(m.map, t.data_pos, m.size, max_tokens, err, errlen);
+        ok = pinned != NULL;
+        if (ok) enc->pos_table = (const float *)(pinned + (enc->w.pos_embd - t.data_pos));
+        if (ok && !warm_up(enc, err, errlen)) {
+            renza_vision_gpu_close();
+            ok = false;
+        }
     }
-    const bool gpu_open = ok && renza_vision_gpu_open(m.map, t.data_pos, m.size, &enc->w,
-                                                      max_tokens * PATCHES_PER_TOKEN, err, errlen);
-    ok = gpu_open && warm_up(enc, err, errlen);
     renza_tensor_table_free(&t);
     renza_model_close(&m);
     if (ok) return enc;
-    if (gpu_open) renza_vision_gpu_close();
-    if (enc) free(enc->pos_table);
     free(enc);
     return NULL;
 }
@@ -267,14 +260,15 @@ uint32_t renza_vision_encoder_embd_dim(const renza_vision_encoder *enc) {
 }
 
 bool renza_vision_encoder_encode(renza_vision_encoder *enc, const uint8_t *encoded, size_t encoded_len,
-                                 renza_vision_rows *out, char *err, size_t errlen) {
+                                 const renza_vision_lender *lender, renza_vision_rows *out,
+                                 char *err, size_t errlen) {
     memset(out, 0, sizeof(*out));
     renza_image image = {0};
     if (!renza_image_decode_memory(&image, encoded, encoded_len, err, errlen)) return false;
     renza_image_patches patches = {0};
     float *rows = NULL;
     const bool ok = qwen4_vision_encode_image(enc, &image, RENZA_VISION_MIN_TOKENS, enc->max_tokens, &rows,
-                                              &patches, err, errlen);
+                                              &patches, lender, err, errlen);
     if (ok) {
         out->rows = rows;
         out->token_count = patches.image_token_count;
@@ -297,6 +291,5 @@ void renza_vision_rows_free(renza_vision_rows *rows) {
 void renza_vision_encoder_close(renza_vision_encoder *enc) {
     if (!enc) return;
     renza_vision_gpu_close();
-    free(enc->pos_table);
     free(enc);
 }

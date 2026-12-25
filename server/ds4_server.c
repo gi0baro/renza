@@ -42,6 +42,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef DS4_SERVER_TEST
+static int test_cond_wait(pthread_cond_t *cv, pthread_mutex_t *mu);
+#define pthread_cond_wait test_cond_wait
+#endif
+
 static volatile sig_atomic_t g_stop_requested = 0;
 static volatile sig_atomic_t g_listen_fd = -1;
 
@@ -507,8 +512,8 @@ static void random_tool_id(char *dst, size_t dstlen, api_style api) {
 }
 
 typedef struct server server;
-static void server_inference_lock(server *s);
-static void server_inference_unlock(server *s);
+static void server_image_lock(server *s);
+static void server_image_unlock(server *s);
 static bool server_encode_image(server *s, const server_image_input *input,
                                 ds4_vision_embedding *out,
                                 char *err, size_t errlen);
@@ -3664,14 +3669,14 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
     }
 
     bool ok = true;
-    server_inference_lock(s);
+    server_image_lock(s);
     for (size_t i = 0; i < count; i++) {
         if (!server_encode_image(s, inputs[i], &embeddings[i], err, errlen)) {
             ok = false;
             break;
         }
     }
-    server_inference_unlock(s);
+    server_image_unlock(s);
     if (!ok) goto done;
 
     r->images = xmalloc(count * sizeof(r->images[0]));
@@ -3688,11 +3693,12 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
         char *prefix = xstrndup(cursor, (size_t)(marker - cursor));
         ds4_tokenize_rendered_chat(e, prefix, &r->prompt);
         free(prefix);
-        if (!ds4_prompt_append_vision(e, &r->prompt, &r->images[i],
-                                      &embeddings[i], err, errlen)) {
-            ok = false;
-            break;
-        }
+        /* Even the host-side append can read the adapter's failure state. */
+        server_image_lock(s);
+        ok = ds4_prompt_append_vision(e, &r->prompt, &r->images[i],
+                                      &embeddings[i], err, errlen);
+        server_image_unlock(s);
+        if (!ok) break;
         r->image_count++;
         memcpy(r->image_markers[i], inputs[i]->marker, sizeof(r->image_markers[i]));
         cursor = marker + strlen(inputs[i]->marker);
@@ -10488,6 +10494,7 @@ struct server {
     pthread_mutex_t inference_mu;
     pthread_mutex_t model_mu;
     pthread_cond_t model_cv;
+    int image_requests; /* Under model_mu: waiting for or holding inference_mu. */
     bool model_busy;
     bool qwen4_batch_mtp;
     bool model_stopping;
@@ -10513,12 +10520,30 @@ struct server {
     uint64_t trace_seq;
 };
 
-static void server_inference_lock(server *s) {
+/* Unlike ds4, renza must exclude image loans even during sampling: both
+ * selection and speculative eval can run a decode window. Register before
+ * contending so the next step cannot repeatedly beat a waiting image. */
+static void server_image_lock(server *s) {
+    pthread_mutex_lock(&s->model_mu);
+    s->image_requests++;
+    pthread_mutex_unlock(&s->model_mu);
     pthread_mutex_lock(&s->inference_mu);
 }
 
-static void server_inference_unlock(server *s) {
+static void server_image_unlock(server *s) {
     pthread_mutex_unlock(&s->inference_mu);
+    pthread_mutex_lock(&s->model_mu);
+    if (--s->image_requests == 0) pthread_cond_broadcast(&s->model_cv);
+    pthread_mutex_unlock(&s->model_mu);
+}
+
+/* Only at outer decode boundaries. A recursive save during prefill already
+ * owns the lock the image needs. */
+static void server_decode_step_lock(server *s) {
+    pthread_mutex_lock(&s->model_mu);
+    while (s->image_requests) pthread_cond_wait(&s->model_cv, &s->model_mu);
+    pthread_mutex_unlock(&s->model_mu);
+    pthread_mutex_lock(&s->inference_mu);
 }
 
 /* The caller holds inference_mu across cache lookup and encoder execution. */
@@ -13730,7 +13755,7 @@ static int server_eval_tokens(server *s, server_slot *slot, int token,
                                                            "client disconnected");
             return DS4_SESSION_SYNC_INTERRUPTED;
         }
-        pthread_mutex_lock(&s->inference_mu);
+        server_decode_step_lock(s);
         int rc = ds4_session_eval(slot->session, token, err, errlen);
         pthread_mutex_unlock(&s->inference_mu);
         if (rc == 0) { accepted[0] = token; *n_accepted = 1; }
@@ -14694,12 +14719,16 @@ decode_again:
         int token;
         if (forcing_thinking_close) {
             token = thinking_close.v[thinking_close_pos++];
-        } else if (j->req.ignore_eos) {
-            token = ds4_session_argmax_ignoring_eos(slot->session,
-                                                    j->req.think_mode);
         } else {
-            token = ds4_session_sample(slot->session, temperature, top_k,
-                                       top_p, min_p, &rng);
+            if (!s->batched_mode) server_decode_step_lock(s);
+            if (j->req.ignore_eos) {
+                token = ds4_session_argmax_ignoring_eos(slot->session,
+                                                        j->req.think_mode);
+            } else {
+                token = ds4_session_sample(slot->session, temperature, top_k,
+                                           top_p, min_p, &rng);
+            }
+            if (!s->batched_mode) pthread_mutex_unlock(&s->inference_mu);
         }
         if (token < 0) {
             finish = "error";
@@ -14732,6 +14761,7 @@ decode_again:
             getenv("DS4_MTP_SPEC_DISABLE") == NULL)
         {
             double step_start = turn.first_step ? now_sec() : 0;
+            server_decode_step_lock(s);
             if (j->req.ignore_eos) {
                 ntok = ds4_session_eval_speculative_argmax_ignoring_eos(
                     slot->session, token, max_tokens - completion,
@@ -14745,6 +14775,7 @@ decode_again:
                     toks, (int)(sizeof(toks) / sizeof(toks[0])),
                     err, sizeof(err));
             }
+            pthread_mutex_unlock(&s->inference_mu);
             if (turn.first_step) turn_resumed(&turn, now_sec() - step_start);
             if (ntok < 0) {
                 finish = "error";
@@ -17054,6 +17085,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 #else
+#undef pthread_cond_wait
 #include "renza_common.h"
 
 static int test_failures = 0;
@@ -25065,6 +25097,8 @@ static struct {
     int window;
     ds4_tokens wrap;
     bool synced;
+    bool record_selection;
+    pthread_cond_t *image_wait;
     bool fail_capture;
     bool fail_install;
     int captures;
@@ -25076,6 +25110,22 @@ static struct {
 
 static pthread_mutex_t turn_test_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t turn_test_cv = PTHREAD_COND_INITIALIZER;
+static _Thread_local pthread_cond_t *turn_test_watch;
+
+/* A plain mutex can also let every picture through first. Defer one
+ * contender until the worker waits or wrongly enters another window. */
+static void turn_test_finish_watch(void) {
+    turn_test_watch = NULL;
+    pthread_mutex_lock(&turn_test_mu);
+    turn_fake.image_wait = NULL;
+    pthread_cond_signal(&turn_test_cv);
+    pthread_mutex_unlock(&turn_test_mu);
+}
+
+static int test_cond_wait(pthread_cond_t *cv, pthread_mutex_t *mu) {
+    if (cv == turn_test_watch) turn_test_finish_watch();
+    return pthread_cond_wait(cv, mu);
+}
 
 enum { TURN_TEST_PROMPT = 4, TURN_TEST_FIRST = 32, TURN_TEST_SPACING = 10 };
 
@@ -25083,6 +25133,15 @@ static void turn_test_record(char step) {
     bool room = turn_fake.count + 1 < sizeof(turn_fake.order);
     TEST_ASSERT(room);
     if (room) turn_fake.order[turn_fake.count++] = step;
+    if (turn_test_watch) turn_test_finish_watch();
+    if (turn_fake.block_at && !strcmp(turn_fake.order, turn_fake.block_at)) {
+        pthread_mutex_lock(&turn_test_mu);
+        turn_fake.blocked = true;
+        pthread_cond_signal(&turn_test_cv);
+        while (!turn_fake.released) pthread_cond_wait(&turn_test_cv, &turn_test_mu);
+        turn_test_watch = turn_fake.image_wait;
+        pthread_mutex_unlock(&turn_test_mu);
+    }
 }
 
 int __wrap_renza_engine_spec(const renza_engine *e) {
@@ -25126,18 +25185,13 @@ int __wrap_renza_session_decode(renza_session *s, int token, const renza_samplin
     if (token >= 0) {
         last = token;
         renza_tokens_push(&s->tokens, token);
+    } else if (turn_fake.record_selection) {
+        turn_test_record('S');
     }
     for (int i = 0; i < n; i++) {
         out[i] = ++last;
         if (i + 1 < n) renza_tokens_push(&s->tokens, last);
         if (token >= 0) turn_test_record('A' + id);
-    }
-    if (turn_fake.block_at && !strcmp(turn_fake.order, turn_fake.block_at)) {
-        pthread_mutex_lock(&turn_test_mu);
-        turn_fake.blocked = true;
-        pthread_cond_signal(&turn_test_cv);
-        while (!turn_fake.released) pthread_cond_wait(&turn_test_cv, &turn_test_mu);
-        pthread_mutex_unlock(&turn_test_mu);
     }
     return n;
 }
@@ -25275,20 +25329,115 @@ static char *turn_test_run(ds4_engine *e, int n, void (*fn)(server *, server_slo
     return turn_test_run_sessions(e, n, KV_RAM_TEST_SESSIONS, fn);
 }
 
-static void test_turn_pair(server *s, server_slot *slot) {
+typedef struct {
+    server *srv;
+    pthread_barrier_t encoding;
+} test_image_batch;
+
+static void *test_image_main(void *arg) {
+    test_image_batch *batch = arg;
+    server_image_lock(batch->srv);
+    turn_test_record('I');
+    pthread_barrier_wait(&batch->encoding);
+    pthread_barrier_wait(&batch->encoding);
+    server_image_unlock(batch->srv);
+    return NULL;
+}
+
+static int test_image_requests(server *s) {
+    pthread_mutex_lock(&s->model_mu);
+    int count = s->image_requests;
+    pthread_mutex_unlock(&s->model_mu);
+    return count;
+}
+
+static bool test_inference_busy(server *s) {
+    int rc = pthread_mutex_trylock(&s->inference_mu);
+    if (!rc) pthread_mutex_unlock(&s->inference_mu);
+    return rc == EBUSY;
+}
+
+static void test_image_handoff(server *s) {
+    turn_test_wait_step();
+    bool locked = test_inference_busy(s);
+    TEST_ASSERT(locked);
+
+    /* Model a preemption between registration and taking inference_mu. */
+    pthread_mutex_lock(&s->model_mu);
+    s->image_requests++;
+    pthread_mutex_unlock(&s->model_mu);
+    turn_fake.image_wait = &s->model_cv;
+
+    test_image_batch batch = {.srv = s};
+    pthread_barrier_init(&batch.encoding, NULL, 2);
+    pthread_t images[2];
+    int started = 0;
+    while (locked && started < 2 &&
+           !pthread_create(&images[started], NULL, test_image_main, &batch)) started++;
+    TEST_ASSERT(started == 2);
+    while (test_image_requests(s) != started + 1) sched_yield();
+    turn_test_release_step();
+    for (int i = 0; i < started; i++) {
+        pthread_barrier_wait(&batch.encoding);
+        TEST_ASSERT(test_inference_busy(s));
+        TEST_ASSERT(test_image_requests(s) >= started + 1 - i);
+        TEST_ASSERT(turn_fake.count == strlen(turn_fake.block_at) + i + 1);
+        pthread_barrier_wait(&batch.encoding);
+    }
+    for (int i = 0; i < started; i++) pthread_join(images[i], NULL);
+    pthread_barrier_destroy(&batch.encoding);
+    pthread_mutex_lock(&turn_test_mu);
+    while (turn_fake.image_wait) pthread_cond_wait(&turn_test_cv, &turn_test_mu);
+    pthread_mutex_unlock(&turn_test_mu);
+    TEST_ASSERT(test_image_requests(s) == 1);
+    pthread_mutex_lock(&s->inference_mu);
+    turn_test_record('I');
+    server_image_unlock(s);
+    TEST_ASSERT(test_image_requests(s) == 0);
+}
+
+static void test_image_step(server *s, const char *step, const char *order) {
+    turn_client a;
+    turn_fake.record_selection = true;
+    turn_fake.block_at = step;
+    turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 2);
+    turn_test_start(s);
+    test_image_handoff(s);
+    turn_test_ok(&a);
+    turn_test_stop(s, order);
+}
+
+static void test_image_during_sync(server *s, server_slot *slot) {
     (void)slot;
+    test_image_step(s, "a", "aIIISAA");
+}
+
+static void test_image_during_selection(server *s, server_slot *slot) {
+    (void)slot;
+    test_image_step(s, "aS", "aSIIIAA");
+}
+
+static void test_image_during_eval(server *s, server_slot *slot) {
+    (void)slot;
+    test_image_step(s, "aSA", "aSAIIIA");
+}
+
+static void turn_test_pair(server *s, bool pictures) {
     turn_client a, b;
     turn_fake.window = 2;
+    if (pictures) turn_fake.block_at = "aAAAAbBB";
     turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 9);
     turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 9);
     turn_test_start(s);
+    if (pictures) test_image_handoff(s);
     char *both_a = turn_test_reply(&a);
     char *both_b = turn_test_reply(&b);
     turn_test_submit(s, &a, 'A', TURN_TEST_PROMPT, 9);
     char *alone_a = turn_test_reply(&a);
     turn_test_submit(s, &b, 'B', TURN_TEST_PROMPT, 9);
     char *alone_b = turn_test_reply(&b);
-    turn_test_stop(s, "aAAAAbBBBBAAAABBBBABaAAAAAAAAAbBBBBBBBBB");
+    turn_test_stop(s, pictures ? "aAAAAbBBIIIBBAAAABBBBABaAAAAAAAAAbBBBBBBBBB"
+                               : "aAAAAbBBBBAAAABBBBABaAAAAAAAAAbBBBBBBBBB");
     const char *content = "\"content\":";
     TEST_ASSERT(strstr(both_a, content) && strstr(alone_a, content) &&
                 !strcmp(strstr(both_a, content), strstr(alone_a, content)));
@@ -25298,6 +25447,16 @@ static void test_turn_pair(server *s, server_slot *slot) {
     free(both_b);
     free(alone_a);
     free(alone_b);
+}
+
+static void test_turn_pair(server *s, server_slot *slot) {
+    (void)slot;
+    turn_test_pair(s, false);
+}
+
+static void test_image_during_turn(server *s, server_slot *slot) {
+    (void)slot;
+    turn_test_pair(s, true);
 }
 
 static void test_turn_arrival(server *s, server_slot *slot) {
@@ -25649,6 +25808,15 @@ static void test_turn_off(server *s, server_slot *slot) {
 }
 
 static void turn_tests_run(ds4_engine *e) {
+    free(turn_test_run(e, 3, test_image_during_turn));
+    free(turn_test_run(e, 0, test_image_during_sync));
+    free(turn_test_run(e, 0, test_image_during_selection));
+    free(turn_test_run(e, 0, test_image_during_eval));
+    if (!getenv("DS4_MTP_SPEC_DISABLE")) {
+        setenv("DS4_MTP_SPEC_DISABLE", "1", 1);
+        free(turn_test_run(e, 0, test_image_during_selection));
+        unsetenv("DS4_MTP_SPEC_DISABLE");
+    }
     char *log = turn_test_run(e, 3, test_turn_pair);
     TEST_ASSERT(strstr(log, "turn paused tokens=8 written=4 turn=4"));
     TEST_ASSERT(strstr(log, "turn resumed tokens=8 waited=") && strstr(log, " ms first_step="));

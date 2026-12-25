@@ -42,6 +42,8 @@ int engine_width = kEmbd;
 bool vision_open_fails = false;
 bool engine_open_fails = false;
 bool encode_fails = false;
+const char* vision_sync_error = nullptr;
+alignas(256) uint8_t vision_buffer[512];
 const uint8_t encoded_image[] = {1, 2, 3};
 float* encoded_rows = nullptr;
 
@@ -49,6 +51,8 @@ float* encoded_rows = nullptr;
 struct Fake {
     std::vector<std::string> argv;
     bool dead = false;
+    bool refuse_loan = false;
+    bool refill_fails = false;
     std::string message = "fake failure";
     std::string info = "fake=1";
     std::vector<int64_t> eos = {kEos};
@@ -112,11 +116,19 @@ renza_vision_encoder* renza_vision_encoder_open(const char* path, uint32_t max_t
 uint32_t renza_vision_encoder_embd_dim(const renza_vision_encoder*) { return vision_width; }
 
 bool renza_vision_encoder_encode(renza_vision_encoder*, const uint8_t* encoded, size_t len,
-                                  renza_vision_rows* out, char* err, size_t errlen) {
+                                  const renza_vision_lender* lender, renza_vision_rows* out, char* err, size_t errlen) {
     calls.emplace_back("vision encode");
     CHECK(len == sizeof(encoded_image) && std::memcmp(encoded, encoded_image, len) == 0);
     *out = {};
-    if (encode_fails) {
+    CHECK(lender && lender->borrow && lender->release);
+    void* device = lender->borrow(lender->context, sizeof vision_buffer);
+    if (!device) {
+        renza_set_err(err, errlen, "generic borrow failure");
+        return false;
+    }
+    CHECK(device == vision_buffer);
+    if (encode_fails || vision_sync_error) {
+        lender->release(lender->context, device, sizeof vision_buffer);
         renza_set_err(err, errlen, "fake encode failure");
         return false;
     }
@@ -128,7 +140,17 @@ bool renza_vision_encoder_encode(renza_vision_encoder*, const uint8_t* encoded, 
     for (size_t i = 0; i < out->token_count * vision_width; ++i) out->rows[i] = (float) i + 0.5f;
     for (size_t i = 0; i < sizeof(out->fingerprint); ++i) out->fingerprint[i] = (uint8_t) (0x80 + i);
     encoded_rows = out->rows;
+    lender->release(lender->context, device, sizeof vision_buffer);
     return true;
+}
+
+const char* renza_vision_encoder_sync_error() { return vision_sync_error; }
+
+void renza_vision_rows_free(renza_vision_rows* rows) {
+    CHECK(rows->rows == encoded_rows);
+    std::free(rows->rows);
+    *rows = {};
+    encoded_rows = nullptr;
 }
 
 void renza_vision_encoder_close(renza_vision_encoder* encoder) {
@@ -161,6 +183,24 @@ std::unique_ptr<Session> Engine::create_session(int64_t ctx, std::string&) {
     std::unique_ptr<Session> s(new Session(*this, ctx));
     session_ = s.get();
     return s;
+}
+
+void* Engine::lend_vision(size_t bytes, std::string& error) {
+    calls.emplace_back("lend");
+    CHECK(bytes == sizeof vision_buffer);
+    if (state_->refuse_loan) {
+        error = "fake cache too small";
+        return nullptr;
+    }
+    return vision_buffer;
+}
+
+void Engine::release_vision(const char* sync_error) {
+    calls.emplace_back("release");
+    if (sync_error || state_->refill_fails) {
+        state_->dead = true;
+        state_->message = sync_error ? sync_error : "fake refill failure";
+    }
 }
 
 int Engine::close() {
@@ -440,8 +480,10 @@ void test_vision_encode() {
     CHECK(strata_engine_open(&e, &opt, err, sizeof err) == RENZA_OK);
     CHECK((calls == std::vector<std::string>{"text open", "vision open", "engine open"}));
     CHECK(strata_engine_has_vision(e));
+    calls.clear();
     renza_vision_embedding em = {};
     CHECK(strata_engine_vision_encode_memory(e, encoded_image, sizeof(encoded_image), &em, err, sizeof err) == RENZA_OK);
+    CHECK((calls == std::vector<std::string>{"vision encode", "lend", "release"}));
     CHECK(em.rows == encoded_rows && em.token_count == 2 && em.grid_width == 2 && em.grid_height == 1);
     CHECK(em.key == UINT64_C(0x8786858483828180));
     for (size_t i = 0; i < sizeof(em.fingerprint); ++i) CHECK(em.fingerprint[i] == (uint8_t) (0x80 + i));
@@ -465,20 +507,41 @@ void test_vision_encode() {
     renza_vision_embedding_free(&span.embedding);
     CHECK(empty_embedding(span.embedding));
     renza_tokens_free(&prompt);
-    strata_session_free(s);
 
+    calls.clear();
     encode_fails = true;
     em.key = 1;
     CHECK(strata_engine_vision_encode_memory(e, encoded_image, sizeof(encoded_image), &em, err, sizeof err) == RENZA_ERROR);
     CHECK(empty_embedding(em) && std::strcmp(err, "fake encode failure") == 0);
+    CHECK((calls == std::vector<std::string>{"vision encode", "lend", "release"}));
     encode_fails = false;
+
     calls.clear();
-    fake->dead = true;
+    fake->refuse_loan = true;
+    CHECK(strata_engine_vision_encode_memory(e, encoded_image, sizeof(encoded_image), &em, err, sizeof err) == RENZA_ERROR);
+    CHECK(empty_embedding(em) && std::strcmp(err, "fake cache too small") == 0);
+    CHECK((calls == std::vector<std::string>{"vision encode", "lend"}));
+    CHECK(fake->request_open && fake->finishes == 0 && fake->invalidates == 0);
+    fake->refuse_loan = false;
+    strata_session_free(s);
+
+    calls.clear();
+    fake->refill_fails = true;
+    CHECK(strata_engine_vision_encode_memory(e, encoded_image, sizeof(encoded_image), &em, err, sizeof err) == RENZA_ENGINE_DEAD);
+    CHECK(empty_embedding(em) && encoded_rows == nullptr && std::strcmp(err, "fake refill failure") == 0);
+    CHECK((calls == std::vector<std::string>{"vision encode", "lend", "release"}));
+    calls.clear();
     em.key = 1;
     CHECK(strata_engine_vision_encode_memory(e, encoded_image, sizeof(encoded_image), &em, err, sizeof err) == RENZA_ENGINE_DEAD);
     CHECK(empty_embedding(em) && calls.empty());
     strata_engine_close(e);
     CHECK((calls == std::vector<std::string>{"engine close", "vision close", "text close"}));
+    CHECK(strata_engine_open(&e, &opt, err, sizeof err) == RENZA_OK);
+    vision_sync_error = "fake synchronization failure";
+    CHECK(strata_engine_vision_encode_memory(e, encoded_image, sizeof(encoded_image), &em, err, sizeof err) == RENZA_ENGINE_DEAD);
+    CHECK(empty_embedding(em) && std::strcmp(err, vision_sync_error) == 0);
+    vision_sync_error = nullptr;
+    strata_engine_close(e);
     engine_width = kEmbd;
 
     const char* vision_only[] = {"--vision"};

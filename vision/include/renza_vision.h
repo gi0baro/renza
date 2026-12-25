@@ -31,9 +31,21 @@ typedef struct {
     uint8_t fingerprint[RENZA_VISION_IMAGE_FINGERPRINT_BYTES];
 } renza_vision_rows;
 
-/* Reads the mmproj, uploads every weight to the GPU and reserves the work
- * memory for an image of max_tokens (in [RENZA_VISION_MIN_TOKENS,
- * RENZA_VISION_MAX_TOKENS_LIMIT]), so the encoder's VRAM is taken at open.
+/* One contiguous 256-byte-aligned device range, ready for use on return,
+ * or NULL on failure. Both callbacks are required for a non-NULL lender.
+ * release runs after synchronization, also on failure. NULL lender means
+ * cudaMalloc/cudaFree. CPU mode never calls the lender. */
+typedef struct {
+    void *context;
+    void *(*borrow)(void *context, size_t bytes);
+    void (*release)(void *context, void *device, size_t bytes);
+} renza_vision_lender;
+
+/* Pins the mmproj tensor data in host memory, creates the CUDA0 cuBLAS
+ * handle and encodes one blank image of max_tokens in device memory it
+ * frees again, so the handle's own allocations exist before anything else
+ * sizes itself to the card. max_tokens is in [RENZA_VISION_MIN_TOKENS,
+ * RENZA_VISION_MAX_TOKENS_LIMIT].
  * Only one encoder may be open in a process.  NULL with a message in err
  * on failure. */
 renza_vision_encoder *renza_vision_encoder_open(const char *mmproj_path, uint32_t max_tokens,
@@ -45,7 +57,11 @@ uint32_t renza_vision_encoder_embd_dim(const renza_vision_encoder *enc);
  * success *out is new rows the caller owns; otherwise *out is zeroed and
  * err holds the reason. */
 bool renza_vision_encoder_encode(renza_vision_encoder *enc, const uint8_t *encoded, size_t encoded_len,
-                                 renza_vision_rows *out, char *err, size_t errlen);
+                                 const renza_vision_lender *lender, renza_vision_rows *out,
+                                 char *err, size_t errlen);
+/* For the Qwen lender's release callback: NULL if synchronization succeeded,
+ * otherwise the CUDA error. In the latter case the range cannot be reused. */
+const char *renza_vision_encoder_sync_error(void);
 /* Frees rows and zeroes *rows.  NULL is a no-op. */
 void renza_vision_rows_free(renza_vision_rows *rows);
 void renza_vision_encoder_close(renza_vision_encoder *enc);
@@ -56,16 +72,6 @@ void renza_vision_encoder_close(renza_vision_encoder *enc);
 typedef struct renza_mistral5_vision renza_mistral5_vision;
 renza_mistral5_vision *renza_mistral5_vision_open(const char *model_path, bool gpu,
                                                  char *err, size_t errlen);
-
-/* One contiguous 256-byte-aligned device range, ready for use on return,
- * or NULL on failure. Both callbacks are required for a non-NULL lender.
- * release runs after synchronization, also on failure. NULL lender means
- * cudaMalloc/cudaFree. CPU mode never calls the lender. */
-typedef struct {
-    void *context;
-    void *(*borrow)(void *context, size_t bytes);
-    void (*release)(void *context, void *device, size_t bytes);
-} renza_vision_lender;
 
 /* Same ownership and error contract as renza_vision_encoder_encode. The
  * grid excludes separators. With breaks enabled and both markers present,

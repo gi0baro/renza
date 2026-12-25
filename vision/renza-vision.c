@@ -115,7 +115,7 @@ int main(int argc, char **argv) {
     if (!data) fail(err);
     renza_vision_rows rows;
     bool ok = m5 ? renza_mistral5_vision_encode(m5, data, len, NULL, &rows, err, sizeof(err))
-                 : renza_vision_encoder_encode(enc, data, len, &rows, err, sizeof(err));
+                 : renza_vision_encoder_encode(enc, data, len, NULL, &rows, err, sizeof(err));
     if (!ok) fail(err);
     free(data);
     if (!write_sve(out, &rows)) {
