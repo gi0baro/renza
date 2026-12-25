@@ -193,6 +193,47 @@ static void test_store_round_trip(ds4_engine *e, ds4_kvstore *kc, const char *di
     ds4_tokens_free(&live);
 }
 
+static void test_visible_suffix_offset(ds4_engine *e) {
+    const size_t matched = strlen(CONVERSATION);
+    const size_t answer = matched - strlen("<|im_end|>\n");
+    ds4_tokens kv = {0};
+    ds4_tokenize_rendered_chat(e, "Paris.", &kv);
+    CHECK(ds4_kvstore_visible_suffix_offset(e, &kv, CONVERSATION, matched) == answer);
+    CHECK(ds4_kvstore_visible_suffix_offset(e, &kv, CONVERSATION, matched - 1) == answer);
+    CHECK(ds4_kvstore_visible_suffix_offset(e, &kv, CONVERSATION, answer) == answer);
+    ds4_tokens_push(&kv, ds4_token_eos(e));
+    CHECK(ds4_kvstore_visible_suffix_offset(e, &kv, CONVERSATION, matched) == matched);
+    ds4_tokens_free(&kv);
+}
+
+static void test_visible_resume(ds4_engine *e, const char *dir) {
+    ds4_kvstore kc = {0};
+    open_ram_store(&kc, dir, RAM_COPIES);
+    char *text = strdup(CONVERSATION);
+    text[strlen(text) - strlen("<|im_end|>\n")] = '\0';
+    ds4_tokens live = {0};
+    ds4_session *s = session_of(e, text, &live);
+    char *prompt = concat(CONVERSATION, NEXT_TURN);
+    char *edited = concat(text, " and Lyon.<|im_end|>\n");
+    uint64_t id = 0, hit = 0;
+    CHECK(ds4_kvstore_ram_capture(&kc, e, s, "evict", CONVERSATION,
+                                  DS4_KVSTORE_EXT_THINKING_VISIBLE, "thinking-visible", NULL, &id));
+    CHECK(id != 0 && load(&kc, e, prompt, &hit) == live.len && hit == id);
+    CHECK(load(&kc, e, edited, &hit) == 0);
+    CHECK(ds4_kvstore_ram_write_next(&kc));
+    ds4_kvstore_close(&kc);
+
+    open_ram_store(&kc, dir, RAM_COPIES);
+    CHECK(load(&kc, e, prompt, &hit) == live.len && hit == 0);
+    CHECK(load(&kc, e, edited, &hit) == 0);
+    ds4_kvstore_close(&kc);
+    ds4_session_free_test_checkpoint(s);
+    ds4_tokens_free(&live);
+    free(edited);
+    free(prompt);
+    free(text);
+}
+
 /* Longest text prefix across copies and files; a copy beats the file of its
  * key, a longer file beats a copy. */
 static void test_ram_lookup_rule(ds4_engine *e, const char *dir) {
@@ -651,6 +692,8 @@ int main(int argc, char **argv) {
     ds4_kvstore_close(&kc);
     remove_dir(dir);
 
+    test_visible_suffix_offset(e);
+    run("visible key resumes before EOS from RAM and file", test_visible_resume, e);
     run("RAM copy found by the file lookup's rule", test_ram_lookup_rule, e);
     run("RAM copy's file written later, loaded by a fresh store", test_ram_file_written_later, e);
     run("limit drops the copy unused for longest", test_ram_limit_drops_oldest, e);
