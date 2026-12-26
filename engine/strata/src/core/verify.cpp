@@ -331,6 +331,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t nQ = (uint64_t) (g.n_qsa_layers() + strata::kernels::loop_extra_qsa_slots(0, g.n_layers, g.qsa_interval));
     loop_on_ = strata::kernels::loop_adapter().loaded();
     if (loop_on_) loop_plan_ = strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_);
+    loop_revisit_.assign(loop_plan_.size(), 0);
+    for (size_t i = 0; i < loop_plan_.size(); ++i)
+        for (size_t j = i + 1; j < loop_plan_.size() && !loop_revisit_[i]; ++j)
+            loop_revisit_[i] = loop_plan_[j].layer == loop_plan_[i].layer;
     const size_t step_n = std::max<size_t>((size_t) g.n_layers, loop_plan_.size());
     const uint64_t HS = (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM;
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
@@ -1886,7 +1890,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         progress_at("verify window: the CPU experts of layer", l);
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
-                 h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l);
+                 h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l, loop_on_ && loop_revisit_[(size_t) (k / G)] != 0);
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();

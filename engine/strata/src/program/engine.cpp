@@ -694,9 +694,10 @@ struct Drive {
 
 /// Plan v0.3 P6: the pool for a verify window.
 void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
-                      int64_t layer) {
+                      int64_t layer, bool revisit) {
     Drive* t = (Drive*) user;
     t->d.layers = layer;
+    t->d.fetch_hold = revisit;
     const Clock::time_point a = Clock::now();
     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();

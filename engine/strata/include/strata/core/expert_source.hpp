@@ -579,6 +579,11 @@ struct ExpertDispatch {
     int32_t* res_mut = nullptr;
     std::vector<uint8_t> in_flight;
     std::vector<uint8_t> fetch_mark;   ///< per expert of the layer: routed in the window
+    /// renza: the window runs this layer again (a looped core layer before its last pass).  The share is fetched as
+    /// usual and nothing is admitted: the later pass routes anew and could route the evicted expert while the device's
+    /// table, patched only at a window's launch, still names its slot (doorbell_publish_res would then skip the
+    /// activation the CPU computes it from).  The layer's last pass admits.
+    bool fetch_hold = false;
     /// STRATA_ADAPT_FETCH: whether the pool can admit into `layer` now (a window still needs a PCIe share there)
     bool fetch_can(int64_t layer) const;
     /// per layer: the PCIe share fetched there since the tier's last round (the tier leaves those layers' fetchable

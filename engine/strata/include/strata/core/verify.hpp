@@ -67,8 +67,9 @@ struct AdaptGate {
 class NativeHead;
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
+/// `revisit` (renza): the window runs `layer` again after this call (a looped core layer before its last pass).
 using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
-                             int64_t layer);
+                             int64_t layer, bool revisit);
 
 struct VerifyHits {
     const int32_t* d_res = nullptr;      ///< device [n_layers * n_expert] slot or -1
@@ -269,6 +270,7 @@ private:
     int64_t lb_ = 0, le_ = -1;           ///< the layers this verifier runs (-1: to the last)
     bool loop_on_ = false;               ///< the loop adapter is loaded (set by init)
     std::vector<strata::kernels::LoopStep> loop_plan_;   ///< the schedule, built by init only when loop_on_
+    std::vector<uint8_t> loop_revisit_;  ///< renza: per step of loop_plan_, a later step runs the same layer
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
     bool staged_ = false;
