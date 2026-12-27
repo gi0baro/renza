@@ -1,4 +1,4 @@
-# Run third_party/fetch-llama.sh, then configure with: cmake -S . -B build -G Ninja
+# Configure with: cmake -S . -B build -G Ninja
 # The default build stays C-only; ctest builds the selected CPU tests via a fixture.
 # Build the engine explicitly with: cmake --build build --target renza-engine
 # and the server on it with: cmake --build build --target renza
@@ -16,11 +16,6 @@ endif()
 enable_testing()
 set(STRATA_ENABLE_CUDA ON)
 set(STRATA_Q6K_EXPERTS ON)
-set(STRATA_MMQ_KQUANTS OFF)
-set(STRATA_GGML_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp")
-if(NOT EXISTS "${STRATA_GGML_DIR}/ggml/CMakeLists.txt")
-    message(FATAL_ERROR "Run third_party/fetch-llama.sh before configuring (no network FetchContent).")
-endif()
 option(RENZA_BUILD_STRATA_TESTS "Register Strata's CPU-only tests (built on demand by ctest)" ON)
 set(STRATA_BUILD_TESTS ${RENZA_BUILD_STRATA_TESTS})
 set(STRATA_BUILD_CONVERSATION_TESTS ${RENZA_BUILD_STRATA_TESTS})
@@ -36,11 +31,19 @@ set(strata_cpu_tests
     suffix_drafter_test controller_test draft_policy_test
     coupled_draft_test spec_prob_test conversation_cache_test
     conversation_memory_test conversation_file_test session_save_reclaim_test
-    conversation_split_failure_test arch_defaults_test nv_defaults_test window_evict_test
+    conversation_split_failure_test prompt_checkpoint_grid_test arch_defaults_test nv_defaults_test window_evict_test
     adapt_decay_test ple_residency_test
     auto_cache_test pcie_share_rule_test adapt_async_default_test
-    lookup_default_test mmq_ids_margin_test qsa_two_pass_test qsa_two_pass_status_test)
+    fused_tile_rule_test fused_tq_default_test loan_rules_test
+    fp16_rows_rule_test staged_fo_rule_test share_own_rule_test copy_events_test
+    lookup_default_test qsa_two_pass_test qsa_two_pass_status_test kv_host_dma_test)
 if(RENZA_BUILD_STRATA_TESTS)
+    if(TARGET fused_gate_test)
+        list(APPEND strata_cpu_tests fused_gate_test)
+    endif()
+    if(TARGET pool_determinism)
+        list(APPEND strata_cpu_tests pool_determinism)
+    endif()
     set_tests_properties(${strata_cpu_tests} DIRECTORY engine/strata
         PROPERTIES FIXTURES_REQUIRED strata_cpu_tests TIMEOUT 120)
     add_test(NAME renza-ncx-mxfp4-test COMMAND renza-ncx-mxfp4-test)
@@ -193,6 +196,12 @@ target_link_libraries(renza_engine_cuda PUBLIC strata_serve renza_strata_dsv41 r
 add_executable(renza-engine EXCLUDE_FROM_ALL engine/serve/serve_main.c)
 target_compile_options(renza-engine PRIVATE ${RENZA_C_FLAGS})
 target_link_libraries(renza-engine PRIVATE renza_engine_cuda pthread)
+
+# Qwen's prompt-path quality tool (tests/server/qw_perplexity.sh), over Strata's engine library.
+add_executable(renza-qwen-nll EXCLUDE_FROM_ALL engine/renza_qwen_nll.cpp)
+target_compile_features(renza-qwen-nll PRIVATE cxx_std_20)
+target_compile_options(renza-qwen-nll PRIVATE -Wall -Wextra)
+target_link_libraries(renza-qwen-nll PRIVATE strata_serve)
 
 add_executable(renza EXCLUDE_FROM_ALL server/ds4_server.c)
 target_compile_options(renza PRIVATE ${RENZA_C_FLAGS})

@@ -1,5 +1,6 @@
 // src/core/pcie_share_rule_test.cpp - the decode miss share's rule, its ceiling and the 0.2.10.1 defaults (no GPU needed).
 #include "strata/core/pcie_share_rule.hpp"
+#include "strata/core/fetch_hold.hpp"  // renza: admission of the PCIe share
 
 #include <cmath>
 #include <cstdio>
@@ -49,6 +50,16 @@ int main() {
     CHECK(!pcie_k_rule_default(true, true, nullptr));
     CHECK(!pcie_k_rule_default(true, false, "0"));
     CHECK(pcie_k_rule_default(false, false, "1"));
+    // renza: only the last group's last visit may admit. G=1 keeps the loop mark (only group 0 runs).
+    using strata::core::verify_fetch_hold;
+    for (int grp = 0; grp < 2; ++grp) {
+        CHECK(!verify_fetch_hold(false, 1, grp));
+        CHECK(verify_fetch_hold(true, 1, grp));
+    }
+    CHECK(verify_fetch_hold(false, 2, 0));
+    CHECK(!verify_fetch_hold(false, 2, 1));
+    CHECK(verify_fetch_hold(true, 2, 0));
+    CHECK(verify_fetch_hold(true, 2, 1));
     if (fails == 0) std::printf("pcie_share_rule_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

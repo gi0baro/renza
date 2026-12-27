@@ -37,6 +37,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_GU_SWIGLU", "1"},           // -0.8, -1.4
             {"STRATA_QSA_ROWS", "1"},            // -0.5, -1.2
             {"STRATA_B6_MMVQ_ROWS", "1"},        // A4000 0, 3060 -1.7
+            {"STRATA_DEQUANT_SIDE", "1"},        // renza: v0.2.44's sm_86 table (431a26db1), not in 148-nv's drop-one
+            {"STRATA_EXP_MODE", "8"},
         };
     }
     return t;

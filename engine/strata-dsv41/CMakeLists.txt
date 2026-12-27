@@ -60,8 +60,12 @@ add_library(renza_dsv41_common OBJECT EXCLUDE_FROM_ALL
     src/dsv41/ds4_options.cpp src/dsv41/ds4_round.cpp src/platform/io_priority.cpp)
 target_include_directories(renza_dsv41_common PUBLIC src/dsv41 PRIVATE include)
 
+# renza: share the same quant objects with Qwen, keeping their original compile environment.
+add_library(strata_quant STATIC EXCLUDE_FROM_ALL ${quant_sources})
+target_include_directories(strata_quant PUBLIC include PRIVATE src/dsv41 src/quant src/prefill)
+target_include_directories(strata_quant SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+
 add_library(renza_strata_dsv41 STATIC EXCLUDE_FROM_ALL
-    ${quant_sources}
     src/dsv41/ds4_q10_cpu.cpp
     src/dsv41/ds4_q10_cpu_avx2.cpp
     src/dsv41/ds4_q10_cpu_avx512.cpp
@@ -82,7 +86,7 @@ add_library(renza_strata_dsv41 STATIC EXCLUDE_FROM_ALL
     src/dsv41/ds4_packinfo.cpp)
 target_include_directories(renza_strata_dsv41 PRIVATE include src/dsv41 src/quant src/prefill)
 target_compile_options(renza_strata_dsv41 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-target_link_libraries(renza_strata_dsv41 PUBLIC CUDA::cudart PRIVATE renza_dsv41_common CUDA::cublas Threads::Threads ${CMAKE_DL_LIBS})
+target_link_libraries(renza_strata_dsv41 PUBLIC CUDA::cudart PRIVATE strata_quant renza_dsv41_common CUDA::cublas Threads::Threads ${CMAKE_DL_LIBS})
 
 add_executable(renza-dsv41-engine EXCLUDE_FROM_ALL src/dsv41/ds4_main.cpp)
 target_link_libraries(renza-dsv41-engine PRIVATE renza_strata_dsv41)

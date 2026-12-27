@@ -46,7 +46,15 @@
 #endif
 
 #ifdef STRATA_NATIVE_EXPERTS
-#include "ggml.h"   // --mtp-q4: the head rows' and projections' formats, dequantized and requantized at load
+#include "strata/quant/act.hpp"
+#include "strata/quant/dequant.hpp"
+
+namespace {
+bool mtp_to_float(int type, const void* src, float* dst, int64_t n) {
+    return strata::quant::dequant_row((strata::quant::Type) type, src, dst, n);
+}
+void mtp_quant_q4_0(const float* x, void* dst, int64_t n) { strata::quant::quantize_q4_0_ref(x, dst, n); }
+}  // namespace
 #endif
 
 namespace strata::core {
@@ -165,14 +173,12 @@ bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& er
     }
     std::vector<uint8_t> host((size_t) total);
     std::vector<float> row;
-    const auto* q8t = ggml_get_type_traits(GGML_TYPE_Q8_0);
     for (const auto& [t, off] : plan) {
         row.resize((size_t) t->cols);
         const uint64_t in_row = (uint64_t) (t->cols / 32) * 34, out_row = (uint64_t) (t->cols / 32) * 18;
         for (int64_t r = 0; r < t->rows; ++r) {
-            q8t->to_float(blob.data() + t->off + (uint64_t) r * in_row, row.data(), t->cols);
-            ggml_quantize_chunk(GGML_TYPE_Q4_0, row.data(), host.data() + off + (uint64_t) r * out_row, 0, 1, t->cols,
-                                nullptr);
+            if (!mtp_to_float(GGML_Q8_0, blob.data() + t->off + (uint64_t) r * in_row, row.data(), t->cols)) { err = "mtp: --mtp-q4 cannot read a Q8_0 projection"; return false; }
+            mtp_quant_q4_0(row.data(), host.data() + off + (uint64_t) r * out_row, t->cols);
         }
         q4_off_.push_back({t->name, off});
     }
@@ -192,15 +198,14 @@ bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& er
 bool MtpDrafter::make_q4_head(std::string& err) {
 #ifdef STRATA_NATIVE_EXPERTS
     const int64_t N = g_->n_embd;
-    const auto* tt = ggml_get_type_traits((ggml_type) head_->type());
-    if (tt == nullptr || tt->to_float == nullptr || N % 32 != 0) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
+    if (N % 32 != 0) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
     const size_t in_row = head_->row_bytes(), out_row = (size_t) (N / 32) * 18;
     std::vector<uint8_t> src((size_t) n_dvocab_ * in_row), dst((size_t) n_dvocab_ * out_row);
     if (cudaMemcpy(src.data(), dhead_, src.size(), cudaMemcpyDeviceToHost) != cudaSuccess) { err = "mtp: reading the draft head"; return false; }
     std::vector<float> row((size_t) N);
     for (int64_t r = 0; r < n_dvocab_; ++r) {
-        tt->to_float(src.data() + (size_t) r * in_row, row.data(), N);
-        ggml_quantize_chunk(GGML_TYPE_Q4_0, row.data(), dst.data() + (size_t) r * out_row, 0, 1, N, nullptr);
+        if (!mtp_to_float(head_->type(), src.data() + (size_t) r * in_row, row.data(), N)) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
+        mtp_quant_q4_0(row.data(), dst.data() + (size_t) r * out_row, N);
     }
     // the Q4_0 rows replace the subset in place (they are smaller)
     if (cudaMemcpy(dhead_, dst.data(), dst.size(), cudaMemcpyHostToDevice) != cudaSuccess) { err = "mtp: writing the draft head"; return false; }

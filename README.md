@@ -12,7 +12,6 @@ Built on ds4, Strata and Project Maya, with llama.cpp's ggml. MIT, see [LICENSE]
 ## Bootstrap
 
 ```sh
-third_party/fetch-llama.sh
 cmake -S . -B build -G Ninja && cmake --build build --target renza
 ```
 

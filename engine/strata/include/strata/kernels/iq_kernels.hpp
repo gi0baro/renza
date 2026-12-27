@@ -68,4 +68,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups = 0);
 
+/// renza: host calls that dispatched both stages of native_expert_grouped on the mode-8 layout.
+uint64_t native_expert_mode8_calls();
+
 }  // namespace strata::kernels

@@ -1,5 +1,6 @@
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
 #include "strata/core/verify.hpp"
+#include "strata/core/fetch_hold.hpp"  // renza: verify_fetch_hold
 #include "strata/core/window_evict.hpp"
 #include "strata/core/host_graph_launch.hpp"
 #include "strata/core/dma_batch.hpp"
@@ -1890,7 +1891,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         progress_at("verify window: the CPU experts of layer", l);
         if (pool != nullptr)
             pool(user, h_x_ + (size_t) tb * g.n_embd, h_ids_ + (size_t) tb * ss.k, n, ss.k,
-                 h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l, loop_on_ && loop_revisit_[(size_t) (k / G)] != 0);
+                 h_ymiss_ + (size_t) tb * ss.k * g.n_embd, l,
+                 verify_fetch_hold(loop_on_ && loop_revisit_[(size_t) (k / G)] != 0, G, grp));  // renza: admit on last visit only
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         _mm_sfence();
@@ -2058,21 +2060,16 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
     if (n <= 0) { v->raise_flag_b_ordered(want); return; }   // an empty plan stays behind the copies already queued
     v->copy_used_ = true;
     uint8_t* stage = (uint8_t*) v->sink_.staging;
-    // STRATA_DMA_BATCH (midhatn's #807, F12): the group's independent uploads as one cudaMemcpyBatchAsync.  Mode 0 is
-    // the loop the engine always ran, errors unchecked (it never stops the engine).  A batch mode whose uploads
-    // cannot be submitted stops the engine: flag B must not release the consumers to expert weights that were never
-    // copied.
+    // STRATA_DMA_BATCH (midhatn's #807, F12): the group's independent uploads go through copy_expert_blobs, which
+    // checks every submission result and fails closed so flag B never releases consumers to expert weights that were
+    // not copied.
     const int batch_mode = strata::core::dma_batch_mode();
-    if (batch_mode == 0) {
-        for (int i = 0; i < n; ++i) cudaMemcpyAsync(stage + (size_t) i * bytes, src[i], bytes, cudaMemcpyHostToDevice, v->copy_);
-    } else {
-        const auto copied = strata::core::copy_expert_blobs(stage, src, n, bytes, v->copy_, batch_mode);
-        if (copied != cudaSuccess) {
-            std::fprintf(stderr, "strata DMA: expert upload failed: %s\n", cudaGetErrorString(copied));
-            std::fflush(stderr);
-            v->release_gpu_waits(5000);
-            std::abort();
-        }
+    const auto copied = strata::core::copy_expert_blobs(stage, src, n, bytes, v->copy_, batch_mode);
+    if (copied != cudaSuccess) {
+        std::fprintf(stderr, "strata DMA: expert upload failed: %s\n", cudaGetErrorString(copied));
+        std::fflush(stderr);
+        v->release_gpu_waits(5000);
+        std::abort();
     }
     v->raise_flag_b_ordered(want);   // copy_used_ is set: the host function runs after this group's uploads
 }

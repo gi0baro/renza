@@ -125,7 +125,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             if (t < nh) {
                 const int cell = ids[c0 + t];
                 const long long page = (long long) p.page_table[cell / page_size];
-                r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
             }
             S.row[t] = r;
         }
@@ -480,7 +480,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
     auto row_of = [&](int cell) -> long long {
         if (cell < 0) return -1;
         const long long page = (long long) __ldg(p.page_table + cell / page_size);
-        return (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+        return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
     };
     auto issue = [&](long long r, int st, float& ksr, float& vsr) {
 #pragma unroll
@@ -798,7 +798,7 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
     auto row_of = [&](int cell) -> long long {
         if (cell < 0) return -1;
         const long long page = (long long) __ldg(p.page_table + cell / page_size);
-        return (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+        return page >= 0 ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
     };
     // this warp's 64-dim slice of K (kv = 0) or V (1) of the chunk whose rows the lanes hold, and the cells' scales
     auto issue = [&](long long r, int kv) {

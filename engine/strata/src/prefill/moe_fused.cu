@@ -41,7 +41,7 @@ void ck(cudaError_t e, const char* what) {
 constexpr int AB = 80;                  // activation bytes per 64 values: 64 codes, then {d0, c0, d1, c1}
 constexpr int MAGIC = 0x4B400000;       // the bits of 1.5 * 2^23
 constexpr float MAGICF = 12582912.0f;
-// The Strata Q2_0 blob (moe_mmq.cu strata_q2_kernel, kernels.cu blob_dequant_kernel): gate/up codes [1280][640 B]
+// The Strata Q2_0 blob (kernels.cu blob_dequant_kernel): gate/up codes [1280][640 B]
 // (rows interleaved: gate of feature f at row 2f, its up at 2f + 1), down codes [2560][160 B], gate/up scales
 // [1280][40] fp16, down scales [2560][10] fp16.
 constexpr size_t O_GU_CODES = 0, O_D_CODES = (size_t) 1280 * 640, O_GU_SC = O_D_CODES + (size_t) 2560 * 160,
@@ -155,6 +155,28 @@ __global__ void scan_kernel(Tables tb, int E) {
     }
     if (e == 0) {
         tb.off[E] = rows;
+        tb.ts[E] = tiles;
+    }
+}
+
+// group_bounds: one gathered group's tables, expert e of the group (a local index) with the rows [bounds[e], bounds[e + 1]);
+// one block, a thread per expert (E <= 1024), the same tables scan_kernel writes
+__global__ void bounds_kernel(const int32_t* __restrict__ bounds, Tables tb, int E) {
+    __shared__ int sh[32];
+    const int e = threadIdx.x;
+    const int o = e < E ? bounds[e] : 0;
+    const int c = e < E ? bounds[e + 1] - o : 0, nt = (c + kTileRows - 1) / kTileRows;
+    int tiles = 0;
+    const int to = block_excl_sum(nt, &tiles, sh);
+    if (e < E) {
+        tb.cnt[e] = c;
+        tb.off[e] = o;
+        tb.fill[e] = o + c;
+        tb.ts[e] = to;
+        for (int i = 0; i < nt; ++i) tb.tiles[to + i] = make_int2(e, o + i * kTileRows);
+    }
+    if (e == 0) {
+        tb.off[E] = bounds[E];
         tb.ts[E] = tiles;
     }
 }
@@ -388,7 +410,7 @@ const DevInfo& dev_info() {
        "smem down");
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&d.occ_gu, expert_kernel<true>, THREADS, smem_bytes(true));
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&d.occ_d, expert_kernel<false>, THREADS, smem_bytes(false));
-    if (d.occ_gu < 1 || d.occ_d < 1) d.cc = 0;                   // does not fit this card: the MMQ path
+    if (d.occ_gu < 1 || d.occ_d < 1) d.cc = 0;                   // does not fit this card: renza: the FP16 path
     cudaGetLastError();
     return d;
 }
@@ -398,8 +420,8 @@ const DevInfo& dev_info() {
 bool built() { return true; }
 bool available() { return dev_info().cc >= 75; }
 // 0.1.36: on by default for the Q2_0 pack (+13-23% prompts on an RTX 5070; teacher-forced against the FP16 path as
-// close as MMQ at 8K and closer at 32K: phaseA-tests s18-tf); STRATA_PF_FUSED=0 keeps MMQ.  The native packs' kernels
-// (moe_fused_iq) stay opt-in: STRATA_PF_FUSED=1 (requested()).
+// close as MMQ at 8K and closer at 32K: phaseA-tests s18-tf).  renza: STRATA_PF_FUSED=0 turns them off (the FP16 path);
+// the native packs' kernels (moe_fused_iq) take STRATA_PF_FUSED unset or 1 (requested()).
 bool enabled() {
     static const bool env = [] {
         const char* v = std::getenv("STRATA_PF_FUSED");
@@ -410,7 +432,7 @@ bool enabled() {
 bool requested() {
     static const bool env = [] {
         const char* v = std::getenv("STRATA_PF_FUSED");
-        return v != nullptr && v[0] == '1';
+        return v == nullptr || v[0] == '1';   // renza: unset reads as 1, as upstream's build without MMQ sets it before main (own_only_switches.hpp)
     }();
     return env && available();
 }
@@ -443,6 +465,15 @@ void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, in
     scan_kernel<<<1, (unsigned) ((n_expert + 31) / 32 * 32), 0, s>>>(tb, n_expert);
     if (n > 0) place_kernel<<<blocks(n, 256), 256, 0, s>>>(ids, n, k, n_expert, tb, slot, src);
     ck(cudaGetLastError(), "group");
+}
+
+void group_bounds(const int32_t* bounds, int n_expert, void* scratch, void* stream) {
+    if (n_expert < 1 || n_expert > 1024) {
+        std::fprintf(stderr, "prefill fused experts: a group of %d experts (the grouping takes 1 to 1024)\n", n_expert);
+        std::exit(1);
+    }
+    bounds_kernel<<<1, (unsigned) ((n_expert + 31) / 32 * 32), 0, (cudaStream_t) stream>>>(bounds, tables(scratch, n_expert), n_expert);
+    ck(cudaGetLastError(), "group_bounds");
 }
 
 void experts(const Batch& b, int n_expert, int64_t n, const void* scratch, const void* xa, const int32_t* src,

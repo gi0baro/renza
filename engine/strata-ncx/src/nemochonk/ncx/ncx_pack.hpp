@@ -43,13 +43,13 @@ bool json_parse(const char* s, size_t n, Json& out, std::string& err);
 enum Code : int {
     C_S2_K = 2, C_S3_K = 3, C_S4_K = 4, C_S5_K = 5, C_S6_K = 6, C_S2_E8P = 7, C_S8_K = 8, C_MXFP4 = 9,
     C_BF16 = 16, C_F32 = 17, C_I32 = 18, C_I16 = 19, C_U16 = 20, C_U8 = 21,
-    C_IQ1_M = 32, C_IQ2_XXS = 33, C_IQ2_XS = 34, C_IQ2_S = 35,
+    C_IQ1_S = 31, C_IQ1_M = 32, C_IQ2_XXS = 33, C_IQ2_XS = 34, C_IQ2_S = 35,
     C_IQ3_XXS = 36, C_IQ3_S = 37, C_IQ4_XS = 38, C_Q4_K = 39, C_Q8_0 = 40,
     C_R4_IQ3S_32 = 41, C_R4_IQ3XXS_32 = 42, C_R4_IQ2_32 = 43,
     C_R4_IQ1_32 = 44, C_R4_IQ2_16 = 45, C_R4_IQ1_16 = 46
 };
 inline bool code_is_r4(int code) { return code >= C_R4_IQ3S_32 && code <= C_R4_IQ1_16; }
-inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_M && code <= C_R4_IQ1_16; }
+inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_16; }
 inline int r4_code_for(int code) {
     switch (code) {
         case C_IQ3_S:   return C_R4_IQ3S_32;
@@ -57,6 +57,7 @@ inline int r4_code_for(int code) {
         case C_IQ2_XXS: return C_R4_IQ2_32;
         case C_IQ2_XS:  return C_R4_IQ2_16;
         case C_IQ2_S:   return C_R4_IQ2_16;
+        case C_IQ1_S:   return C_R4_IQ1_32;
         case C_IQ1_M:   return C_R4_IQ1_16;
         default:        return 0;
     }
@@ -128,7 +129,7 @@ struct Pack {
     // Section 1 is read once, sequentially, into RAM (read_sec1) instead of being faulted in page by page
     uint8_t* sec1buf = nullptr;
     bool is_gguf = false;
-    bool is_mistral5 = false;
+    bool is_mistral5 = false;  // renza: Mistral 5
     bool iq_experts() const { return is_gguf && (experts.empty() || experts.front().c1 != C_MXFP4); }
     std::vector<std::vector<uint8_t>> synth_bufs;
     const uint8_t* ptr(const Tensor& t) const {

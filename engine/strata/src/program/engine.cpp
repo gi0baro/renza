@@ -46,6 +46,7 @@
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/prompt_checkpoint_grid.hpp"
 #include "strata/core/nv_defaults.hpp"
 #include "strata/core/nv_chunk.hpp"
 #include "strata/core/pcie_share_rule.hpp"
@@ -54,12 +55,10 @@
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/prefill/prefill.hpp"
-#if defined(STRATA_PREFILL_MMQ)
-#include "strata/prefill/moe_mmq.hpp"
-#endif
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/conv_cache.hpp"
+#include "strata/prefill/loan_rules.hpp"
 #include "strata/prefill/share_rules.hpp"
 #include "strata/program/split_ring.hpp"
 #include "strata/program/draft_kv_plan.hpp"
@@ -1503,6 +1502,7 @@ struct EngineState {
     std::optional<uint64_t> model_fp, config_fp;   // session_identity's, computed once
     int64_t tail_ckpt_len = -1;   // --prompt-cache-tail: the length of the one tail checkpoint alive (-1 = none)
     int64_t pp_total = 0, pp_from = 0, pp_next_check = 0;
+    int64_t pp_check_anchor = 0;   // #6052: where the request resumed: the periodic checkpoints sit on its grid
     bool pp_tail_saved = false;
     // #471: the position the prompt pass has read up to (a chunk's or a window's end): what a request cancelled
     // mid-read reports as read, instead of the whole prompt
@@ -2150,10 +2150,6 @@ int EngineState::start_up(int argc, char** argv) {
                             strata::ggml_type_name((uint32_t) f.gu_type), strata::ggml_type_name((uint32_t) f.d_type),
                             f.gu_type, f.d_type);
             }
-#if defined(STRATA_PREFILL_MMQ)
-            (void) strata::prefill::mmq::supported(f.gu_type);
-            (void) strata::prefill::mmq::supported(f.d_type);
-#endif
         }
     }
     native_pack = strata::kernels::cpu::expert_layout().native;
@@ -3996,6 +3992,7 @@ int EngineState::start_up(int argc, char** argv) {
         aa.adaptive = o.adapt_every > 0 && o.adapt_swaps > 0;
         aa.arena = srcp == &arena_src;
         aa.adapt_overlap = adapt_overlap();
+        aa.fetch = adapt_fetch();   // #5814
         o.adapt_async_self = strata::core::adapt_async_self_decides(aa);
     }
     if (o.adapt_async) {
@@ -4592,7 +4589,7 @@ int EngineState::serve_setup() {
                 std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
                                      "above); the request goes on without it\n", (long long) done);
             }
-            if (periodic_checkpoint) pp_next_check = done + o.prompt_cache_every;
+            if (periodic_checkpoint) pp_next_check = strata::core::next_periodic_checkpoint(pp_check_anchor, done, o.prompt_cache_every);
             if (tail_checkpoint) pp_tail_saved = true;
         }
         return true;
@@ -5682,6 +5679,7 @@ int EngineState::sync_request(const int32_t* tokens, int64_t n, const ImageSpan*
     pp_reached = read_from;
     pp_exact = true;   // a restore, a checkpoint mount or a zeroed session: the state is exactly at read_from
     pp_t0 = r0;
+    pp_check_anchor = resume;
     pp_next_check = !req_ckpt ? INT64_MAX : resume + o.prompt_cache_every;   // ckpt=0: none
     pp_tail_saved = !req_ckpt;   // ckpt=0 (#861): no tail checkpoint either
     report_progress(resume);   // before reading: this many prompt tokens are reused
@@ -5794,6 +5792,16 @@ int EngineState::sync_request(const int32_t* tokens, int64_t n, const ImageSpan*
         }
         return true;
     };
+    // The loan is sized from the walk the piece takes.  request_chunk's chunk is rounded UP to the 256 grid, but the walk is decided from
+    // the real token count (a piece below stream_all_min() walks staged), so a 999-token piece under a 1,024 floor was lent the
+    // streamed layout's 512-slot ring and fused buffers while it walked staged: 478 more experts streamed per prompt, 275 ms at 1,000
+    // tokens (RTX A6000).  Applies to every piece within 255 tokens under the floor (769-1,023 at 1,024; 2,817-3,071 under the CPU
+    // share's 3,072).  STRATA_PREFILL_LOAN_WALK=0 keeps the rounded chunk.
+    static const bool loan_by_walk = [] { const char* e = std::getenv("STRATA_PREFILL_LOAN_WALK"); return !(e != nullptr && e[0] == '0'); }();
+    auto loan_chunk = [&](int64_t tokens, int64_t chunk) -> int64_t {
+        return loan_by_walk ? strata::prefill::loan_rules::walk_chunk(tokens, chunk, strata::prefill::Prefill::stream_all_min_tokens())
+                            : chunk;
+    };
     // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
     // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
     // participant's own cache, and marking only that participant's own layers
@@ -5802,7 +5810,7 @@ int EngineState::sync_request(const int32_t* tokens, int64_t n, const ImageSpan*
         const auto t_ln = Clock::now();
         // what this segment needs, capped by the configured chunk: a request lends only what its own
         // prompt needs, so a large chunk costs a short prompt nothing
-        const int64_t want_full = request_chunk(tokens, o.prefill_chunk);
+        const int64_t want_full = loan_chunk(tokens, request_chunk(tokens, o.prefill_chunk));
         const int64_t want = o.prefill_head_alias ? o.prefill_chunk : want_full;
         if (want <= 0) {
             e = "prefill: cannot lend buffers for an empty request segment";
@@ -7124,6 +7132,12 @@ int64_t Session::held() const {
 int Session::decode(int32_t token, const Sampling& sampling, int budget, int32_t* out, int cap) {
     if (engine_ == nullptr) return kDead;
     return engine_->state_->s.decode_window(token, sampling, budget, out, cap);
+}
+
+// renza: renza-qwen-nll's row
+int Session::copy_logits(float* row) const {
+    if (engine_ == nullptr) return kDead;
+    return engine_->state_->s.ver.copy_logits(0, row) ? kOk : kRefused;
 }
 
 int Session::finish() { return engine_ != nullptr ? engine_->state_->s.finish_request() : kDead; }

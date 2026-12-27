@@ -67,7 +67,7 @@ struct AdaptGate {
 class NativeHead;
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
-/// `revisit` (renza): the window runs `layer` again after this call (a looped core layer before its last pass).
+/// renza: `revisit` means another token group or loop pass runs `layer` later in this window.
 using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
                              int64_t layer, bool revisit);
 

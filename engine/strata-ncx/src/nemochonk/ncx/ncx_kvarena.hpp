@@ -121,7 +121,7 @@ public:
         return total;
     }
     size_t tokens_max() const { return max_tokens_; }
-    void release_all() {
+    void release_all() {  // renza: bridge teardown
         shrink(0);
         const auto& a = strata::nemochonk::NcVmmApi::get();
         for (const auto& r : regions_) a.free_va(r.va, r.reserved);

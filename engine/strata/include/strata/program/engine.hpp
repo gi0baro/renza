@@ -185,7 +185,7 @@ public:
     // Brings the state to ids[0, n) (n < ctx) and the image rows, resuming from the live state or the longest
     // checkpoint that is a whole prefix (tokens and images), and stops before the first decode window: the last
     // prompt token stays unread.  Finishes an open request first.  `progress` is called once with done = reused()
-    // before anything is read, then after each chunk; `cancel` is polled between chunks and windows.  kOk;
+    // before anything is read, then after each chunk; `cancel` is polled between chunks, between the layers of a chunk (that chunk is then dropped) and windows.  kOk;
     // kInterrupted (held() tells what the state holds); kRefused (bad ids, images or n; nothing changed);
     // kInvalidated; kDead.  After kInterrupted or kInvalidated the request is open until finish, decode refuses.
     int sync(const int32_t* ids, int64_t n, const ImageSpan* images, size_t image_count, const ProgressFn& progress,
@@ -201,6 +201,9 @@ public:
     // is not the engine's own last sample drops the drafts (that window holds the fed token alone).  Returns n, or
     // kRefused, kInvalidated (the request stays open until finish), kDead.
     int decode(int32_t token, const Sampling& sampling, int budget, int32_t* out, int cap);
+    // renza: the head logits of the last decode window's first row (vocab_size() floats), as the window computed
+    // them (Verifier::copy_logits), for renza-qwen-nll. kOk, kRefused when the copy failed, or kDead.
+    int copy_logits(float* row) const;
     // Ends the open request: the live state for the next sync, the per-request stderr summary, stats().
     // Idempotent; kOk or kDead.
     int finish();

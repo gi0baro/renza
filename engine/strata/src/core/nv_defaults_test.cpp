@@ -40,6 +40,8 @@ int main() {
         {"STRATA_ADAPT_NOWAIT", "1"}, {"STRATA_ADAPT_LAG", "2"}, {"STRATA_CPU_IQ_ALL_EXACT1", "1"},
         {"STRATA_SIDE_MIXER", "2"}, {"STRATA_ATTN_DAILY", "1"}, {"STRATA_GR_UP75", "1"},
         {"STRATA_GU_SWIGLU", "1"}, {"STRATA_QSA_ROWS", "1"}, {"STRATA_B6_MMVQ_ROWS", "1"},
+        {"STRATA_DEQUANT_SIDE", "1"},
+        {"STRATA_EXP_MODE", "8"},
     };
     CHECK(a.size() == std::size(expected));
     for (const auto& kv : expected) {

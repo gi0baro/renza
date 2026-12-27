@@ -47,8 +47,8 @@ add_library(renza_strata_ncx STATIC EXCLUDE_FROM_ALL
     renza_ncx_unit.cu ${ncx}/ncx_peer.cu ${ncx}/ncx_kernels.cu
     ${ncx}/ncx_vision.cu ${ncx}/ncx_vision_cpu.cpp ${ncx}/ncx_vision_img.cpp)
 target_include_directories(renza_strata_ncx PRIVATE ${ncx} third_party/stb)
-# Strata v0.2.41's engine/CMakeLists.txt declares project(strata VERSION 0.1.93).
-target_compile_definitions(renza_strata_ncx PRIVATE NCX_VERSION="0.1.93")
+# Strata v0.2.44's engine/CMakeLists.txt declares project(strata VERSION 0.1.96).
+target_compile_definitions(renza_strata_ncx PRIVATE NCX_VERSION="0.1.96")
 target_compile_options(renza_strata_ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>)
 target_link_libraries(renza_strata_ncx PRIVATE renza_ncx_core renza_ncx_zstd renza_ncx_cpuexp renza_ncx_pack)
 

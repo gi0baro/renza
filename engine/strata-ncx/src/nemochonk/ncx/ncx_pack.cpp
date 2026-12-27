@@ -1,5 +1,6 @@
 #include "ncx_pack.hpp"
-#include "renza_mistral5_pack.hpp"
+#include "renza_mistral5_pack.hpp"  // renza: Mistral 5
+#include "ncx_gguf_prior.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -145,6 +146,7 @@ int code_from_name(const std::string& n) {
     if (n == "I16") return C_I16;
     if (n == "U16") return C_U16;
     if (n == "U8") return C_U8;
+    if (n == "IQ1_S") return C_IQ1_S;
     if (n == "IQ1_M") return C_IQ1_M;
     if (n == "IQ2_XXS") return C_IQ2_XXS;
     if (n == "IQ2_XS") return C_IQ2_XS;
@@ -170,6 +172,7 @@ uint64_t matrix_bytes(int code, uint64_t rows, uint64_t cols) {
         case C_BF16: case C_I16: case C_U16: return n * 2;
         case C_F32: case C_I32: return n * 4;
         case C_U8: return n;
+        case C_IQ1_S:   return n / 256 * 50;
         case C_IQ1_M:   return n / 256 * 56;
         case C_IQ2_XXS: return n / 256 * 66;
         case C_IQ2_XS:  return n / 256 * 74;
@@ -209,7 +212,7 @@ bool Pack::pread_all(void* dst, uint64_t off, uint64_t n) const {
 
 bool Pack::pread_expert(const Expert& x, void* dst) const {
     if (!is_gguf) return pread_all(dst, x.off, x.bytes);
-    if (x.c1 == C_MXFP4 && x.c2 == C_MXFP4) return mistral5::read_expert(*this, x, dst);
+    if (x.c1 == C_MXFP4 && x.c2 == C_MXFP4) return mistral5::read_expert(*this, x, dst);  // renza: Mistral 5
     uint8_t* d = (uint8_t*)dst;
     if (!pread_all(d, x.off, x.w1_raw_bytes)) return false;
     if (x.w2off > x.w1_raw_bytes) std::memset(d + x.w1_raw_bytes, 0, x.w2off - x.w1_raw_bytes);
@@ -252,7 +255,7 @@ void Pack::close() {
     release_sec1();
     synth_bufs.clear();
     is_gguf = false;
-    is_mistral5 = false;
+    is_mistral5 = false;  // renza: Mistral 5
     if (map) munmap((void*)map, size);
     map = nullptr;
     if (fd >= 0) ::close(fd);
@@ -419,6 +422,7 @@ static int gguf_type_to_ncx_code(uint32_t gt) {
         case 16: return C_IQ2_XXS;
         case 17: return C_IQ2_XS;
         case 18: return C_IQ3_XXS;
+        case 19: return C_IQ1_S;
         case 21: return C_IQ3_S;
         case 22: return C_IQ2_S;
         case 23: return C_IQ4_XS;
@@ -434,6 +438,7 @@ static const char* ncx_code_name(int c) {
         case C_BF16: return "BF16";
         case C_Q8_0: return "Q8_0";
         case C_Q4_K: return "Q4_K";
+        case C_IQ1_S: return "IQ1_S";
         case C_IQ1_M: return "IQ1_M";
         case C_IQ2_XXS: return "IQ2_XXS";
         case C_IQ2_XS: return "IQ2_XS";
@@ -492,7 +497,7 @@ bool Pack::open_gguf(std::string& err) {
     int n_blocks = 40;
     n_experts = 512;
     std::string arch;
-    mistral5::Geometry geometry;
+    mistral5::Geometry geometry;  // renza: Mistral 5
     for (uint64_t i = 0; i < nkv; ++i) {
         std::string k;
         uint32_t vt = 0;
@@ -501,10 +506,10 @@ bool Pack::open_gguf(std::string& err) {
         if (k == "general.alignment" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; if (v) alignment = v; continue; }
         if (k == "nemochonk.block_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_blocks = (int)v; continue; }
         if (k == "nemochonk.expert_count" && (vt == 4 || vt == 5)) { uint32_t v = 0; if (!r32(v)) return false; n_experts = (int)v; continue; }
-        if (arch.empty() || arch == "mistral5") geometry.record(k, vt, map + pos);
+        if (arch.empty() || arch == "mistral5") geometry.record(k, vt, map + pos);  // renza: Mistral 5
         if (!skip_val(vt)) return false;
     }
-    is_mistral5 = arch == "mistral5";
+    is_mistral5 = arch == "mistral5";  // renza: Mistral 5
     if (is_mistral5 && !geometry.check(err)) return false;
     if (!is_mistral5 && arch != "nemochonk") { err = "gguf general.architecture is not nemochonk (got '" + arch + "')"; return false; }
 
@@ -528,7 +533,7 @@ bool Pack::open_gguf(std::string& err) {
         for (uint32_t d = 0; d < nd; ++d) if (!r64(t.dims[d])) return false;
         if (!r32(t.gtype) || !r64(t.rel_off)) return false;
         t.code = gguf_type_to_ncx_code(t.gtype);
-        if (is_mistral5 && mistral5::is_mxfp4_stack(t.name, t.gtype)) t.code = C_MXFP4;
+        if (is_mistral5 && mistral5::is_mxfp4_stack(t.name, t.gtype)) t.code = C_MXFP4;  // renza: Mistral 5
         rmap[t.name] = (int)i;
     }
     const uint64_t data_start = ((pos + alignment - 1) / alignment) * alignment;
@@ -575,7 +580,7 @@ bool Pack::open_gguf(std::string& err) {
         index[t.name] = (int)tensors.size();
         tensors.push_back(std::move(t));
     };
-    if (is_mistral5) return mistral5::bind(*this, find_raw, add_alias, add_synth, err);
+    if (is_mistral5) return mistral5::bind(*this, find_raw, add_alias, add_synth, err);  // renza: Mistral 5
     auto add_hc_mix_diag = [&](const std::string& dst_name, const RawT* r) -> bool {
         if (!r || r->code != C_F32 || r->bytes < 36) { err = "bad hc_mix tensor for " + dst_name; return false; }
         std::vector<uint8_t> buf(12);
@@ -719,8 +724,20 @@ bool Pack::open_gguf(std::string& err) {
             }
         }
     }
-    std::fprintf(stderr, "[ncx] GGUF opened: %d blocks (%zu MoE x %d experts = %.2f GiB packed experts)\n",
-                 n_blocks, moe_ids.size(), n_experts, sec_len[4] / 1073741824.0);
+    bool used_strata_prior = false;
+    if (n_blocks == 40 && moe_ids.size() == (size_t)kNemoChonkPriorLayers &&
+        n_experts == kNemoChonkPriorExperts &&
+        experts.size() == (size_t)(kNemoChonkPriorLayers * kNemoChonkPriorExperts)) {
+        for (int l = 0; l < kNemoChonkPriorLayers; ++l) {
+            for (int e = 0; e < kNemoChonkPriorExperts; ++e) {
+                experts[(size_t)l * (size_t)kNemoChonkPriorExperts + (size_t)e].p_hit = nemochonk_gguf_prior(l, e);
+            }
+        }
+        used_strata_prior = true;
+    }
+    std::fprintf(stderr, "[ncx] GGUF opened: %d blocks (%zu MoE x %d experts = %.2f GiB packed experts, routing prior: %s)\n",
+                 n_blocks, moe_ids.size(), n_experts, sec_len[4] / 1073741824.0,
+                 used_strata_prior ? "Strata 28x512" : "uniform fallback");
     return true;
 }
 

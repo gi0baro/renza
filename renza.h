@@ -261,8 +261,9 @@ void renza_vision_embedding_free(renza_vision_embedding *embedding);
  * tokens resumed from (renza_session_reused).  Only the session's read-only
  * queries may be called from it; they reflect the state at done. */
 typedef void (*renza_progress_fn)(void *ud, int done, int total);
-/* Polled inside sync between prompt chunks and windows; true stops the sync
- * at the next boundary where the state is consistent. */
+/* Polled inside sync between prompt chunks, between the layers of a chunk and
+ * between windows; true stops the sync. A chunk stopped part-way is not
+ * counted: the state is the one before it. */
 typedef bool (*renza_cancel_fn)(void *ud);
 
 /* Sampling for one decode call.  A zeroed struct is greedy with no filters

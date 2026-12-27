@@ -39,7 +39,7 @@ static inline bool lm_head_supported_by_proxy(const QLin& w) {
 bool Engine::load_dmtp(const std::string& path) {
     Mtp& m = mtp;
     std::string err;
-    const bool embedded = path.empty() && pack.is_mistral5;
+    const bool embedded = path.empty() && pack.is_mistral5;  // renza: embedded MTP
     if (!embedded && !m.pack.open(path, err)) { std::fprintf(stderr, "dmtp5 open: %s\n", err.c_str()); return false; }
     if (!embedded && !m.pack.read_sec1(err)) { std::fprintf(stderr, "dmtp5 read: %s\n", err.c_str()); return false; }
     if (m.pack.have_e8p && !pack.have_e8p && d_e8p) {
@@ -64,12 +64,17 @@ bool Engine::load_dmtp(const std::string& path) {
         m.W_mtp = wp2;
     }
 
-    P = embedded ? &pack : &m.pack;
+    struct RestorePackPtr {
+        ncx::Pack*& slot;
+        ncx::Pack* orig;
+        ~RestorePackPtr() { slot = orig; }
+    } restore_p{P, &pack};
+    P = embedded ? &pack : &m.pack;  // renza: embedded MTP
     m.norm_e = up_bf16("mtp_norm_e.weight", 1, H);
     m.norm_h = up_bf16("mtp_norm_h.weight", 1, H);
     m.norm_out = up_bf16("mtp_norm.weight", 1, H);
     // Split mtp_linear [H, 2*H] into W_e [H, H] and W_h [H, H] in-place on GPU (zero extra steady VRAM!)
-    if (embedded) {
+    if (embedded) {  // renza: embedded MTP
         if (!bind_mistral5_mtp(*this)) return false;
     } else {
         QLin lin_full = up_q("mtp_linear.weight", H, 2 * H);
@@ -112,7 +117,7 @@ bool Engine::load_dmtp(const std::string& path) {
     l.router_bias = up_f32(p + "router_biases", NEXP);
     l.down = up_bf16(p + "routed_expert_down_proj.weight", LAT, H);
     l.up = up_bf16(p + "routed_expert_up_proj.weight", H, LAT);
-    l.latent_norm = embedded ? up_bf16(p + "routed_expert_norm.weight", 1, LAT) : ones768;
+    l.latent_norm = embedded ? up_bf16(p + "routed_expert_norm.weight", 1, LAT) : ones768;  // renza: embedded MTP
     l.sh_w1 = up_q(p + "shared_experts.w1.weight", IDIM, H);
     l.sh_w2 = up_q(p + "shared_experts.w2.weight", H, IDIM);
     // Omit 4-slot LoRA / LiteTree adapter tensors (~6.2 MiB saved): chained autoregressive depth 2-3 runs directly on mtp_layers.0!
@@ -126,7 +131,7 @@ bool Engine::load_dmtp(const std::string& path) {
         }
         std::vector<ncx::ExpDesc> tab((size_t)NEXP, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
         std::vector<uint8_t> h_mask((size_t)NEXP, 0);
-        if (embedded || m.hot_experts < NEXP) {
+        if (embedded || m.hot_experts < NEXP) {  // renza: embedded MTP
             std::vector<int> order((size_t)NEXP);
             std::iota(order.begin(), order.end(), 0);
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
@@ -160,7 +165,7 @@ bool Engine::load_dmtp(const std::string& path) {
                 const int e = keep[k];
                 const ncx::Expert& x = m.pack.experts[(size_t)e];
                 hb.resize(x.bytes);
-                if (!P->pread_expert(x, hb.data())) { std::fprintf(stderr, "dmtp5 hot expert read failed\n"); return false; }
+                if (!P->pread_expert(x, hb.data())) { std::fprintf(stderr, "dmtp5 hot expert read failed\n"); return false; }  // renza: embedded MTP
                 CK(cudaMemcpy(m.d_sec4 + offs[k], hb.data(), x.bytes, cudaMemcpyHostToDevice));
                 uint16_t fl = x.flags;
                 if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
@@ -173,7 +178,7 @@ bool Engine::load_dmtp(const std::string& path) {
                 h_mask[(size_t)e] = 1;
             }
             n_loaded_exp = (int)keep.size();
-            if (m.hot_experts < NEXP) {
+            if (m.hot_experts < NEXP) {  // renza: embedded MTP
                 m.d_res_mask = dalloc<uint8_t>((size_t)NEXP, &bytes_experts);
                 CK(cudaMemcpy(m.d_res_mask, h_mask.data(), (size_t)NEXP, cudaMemcpyHostToDevice));
             }
@@ -431,7 +436,7 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
         nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st2);
         ncx::set_gguf_iq_experts(false);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st2);
-        ncx::set_gguf_iq_experts(pack.iq_experts());
+        ncx::set_gguf_iq_experts(pack.iq_experts());  // renza: embedded MTP
         nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, 1, LAT, EPS, st2);
         nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st2);
         CK(cudaEventRecord(ev_join, st2));
@@ -463,7 +468,7 @@ void Engine::mtp_step_graph_body(const bf16* h_in, bf16* h_out, bool reuse_row) 
         nc_bf16_linear(cb, d_shortcut, l.down, d_latent, 1, LAT, H, st);
         ncx::set_gguf_iq_experts(false);
         ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, 1, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
-        ncx::set_gguf_iq_experts(pack.iq_experts());
+        ncx::set_gguf_iq_experts(pack.iq_experts());  // renza: embedded MTP
         nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, 1, LAT, EPS, st);
         nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, 1, H, LAT, st);
     }
@@ -558,7 +563,7 @@ void Engine::mtp_forward(const int* tok, const bf16* hidden, int N, const bf16* 
     bf16_linear(d_shortcut, l.down, d_latent, N, LAT, H);
     ncx::set_gguf_iq_experts(false);
     ncx::launch_routed_experts(m.d_exp, d_topk_ids, d_topk_wts, d_latent, N, m.topk, CLAMP, d_e8p, xs, d_zroute, st);
-    ncx::set_gguf_iq_experts(pack.iq_experts());
+    ncx::set_gguf_iq_experts(pack.iq_experts());  // renza: embedded MTP
     nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, N, LAT, EPS, st);
     bf16_linear(d_znorm, l.up, d_routed_out, N, H, LAT);
     qlin(l.sh_w1, d_ffn_in, N, d_shared_inter);

@@ -17,7 +17,6 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(STRATA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
-option(STRATA_MMQ_KQUANTS "Build the MMQ prompt kernels for Q4_K / Q5_K / Q5_1 / Q6_K: the experts of Unsloth's K-quant files" ON)
 # Q6_K gate/up in the grouped expert kernels (Unsloth's UD-Q6_K_XL, and layer 2 of UD-Q5_K_XL; docs/QUANTS.md).  On by
 # default since MODEL-UPDATE Phase 1: one more instance per grouped kernel in iq_kernels.cu, +19 KB of sm_60 code,
 # measured to leave every expert-cache slot count as it was (P100, R9700).  -DSTRATA_Q6K_EXPERTS=OFF drops it.
@@ -25,20 +24,24 @@ option(STRATA_Q6K_EXPERTS "Build the Q6_K gate/up grouped expert kernels (UD-Q6_
 if(STRATA_Q6K_EXPERTS)
   add_compile_definitions(STRATA_Q6K_EXPERTS=1)
 endif()
-option(STRATA_ORCA_Q4KS_MMQ "Build the GGML Q5_0 MMQ instance for OrcaRouter Q4_K_S" OFF)
 set(_strata_tests_default OFF)
 option(STRATA_BUILD_TESTS "Build the test suite" ${_strata_tests_default})
 option(STRATA_BUILD_CONVERSATION_TESTS "Build standalone conversation cache tests" OFF)
 option(STRATA_WERROR "Treat compiler warnings as errors" OFF)
 # #2027: defined here, before the GPU section reads it to register the native-expert tests (it was defined at the
 # native-experts section far below, so a first configure registered four tests fewer than the second)
-option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
+option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support" ON)
 
 if(STRATA_BUILD_CONVERSATION_TESTS)
   enable_testing()
   add_executable(conversation_cache_test src/core/conversation_cache_test.cpp)
   target_include_directories(conversation_cache_test PRIVATE include)
   add_test(NAME conversation_cache_test COMMAND conversation_cache_test)
+  # #6052: the periodic conversation checkpoints (--prompt-cache-every) on the resumed request's grid (header-only)
+  add_executable(prompt_checkpoint_grid_test src/core/prompt_checkpoint_grid_test.cpp)
+  target_include_directories(prompt_checkpoint_grid_test PRIVATE include)
+  target_compile_features(prompt_checkpoint_grid_test PRIVATE cxx_std_17)
+  add_test(NAME prompt_checkpoint_grid_test COMMAND prompt_checkpoint_grid_test)
   add_executable(conversation_split_failure_test src/core/conversation_split_failure_test.cpp)
   target_include_directories(conversation_split_failure_test PRIVATE include)
   add_test(NAME conversation_split_failure_test COMMAND conversation_split_failure_test)
@@ -195,6 +198,20 @@ if(STRATA_ENABLE_CUDA)
   add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
   target_include_directories(strata_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata_prefill PUBLIC strata_engine ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  # the prompt path's K/V append under KV streaming, both ways (the kernel's own stores to the host copy against the
+  # staging pool's DMA, core/kv_host_dma.hpp): host copies, a read-back on another stream and the VRAM slots byte-equal
+  # (GPU, synthetic, no model; skips with 77 without a GPU).  renza: built on demand
+  # (cmake --build <dir> --target kv_host_dma_parity), not registered with ctest.
+  if(STRATA_BUILD_TESTS)
+    # renza: on demand like kv_host_dma_parity, not registered with ctest
+    add_executable(native_grouped_parity EXCLUDE_FROM_ALL src/kernels/native_grouped_parity.cpp)
+    target_include_directories(native_grouped_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(native_grouped_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+
+    add_executable(kv_host_dma_parity EXCLUDE_FROM_ALL src/prefill/kv_host_dma_parity.cpp)
+    target_include_directories(kv_host_dma_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(kv_host_dma_parity PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
+  endif()
 
   add_library(strata_serve STATIC src/program/engine.cpp)
   target_include_directories(strata_serve PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -242,10 +259,32 @@ if(STRATA_BUILD_TESTS)
   add_executable(nv_defaults_test src/core/nv_defaults_test.cpp src/core/nv_defaults.cpp)
   target_include_directories(nv_defaults_test PRIVATE include)
   add_test(NAME nv_defaults_test COMMAND nv_defaults_test)
-  # PR #5108: the MMQ row table's over-read margin follows the backend tile bound; every fixup read stays inside (header-only, no GPU)
-  add_executable(mmq_ids_margin_test tests/prefill/mmq_ids_margin_test.cpp)
-  target_include_directories(mmq_ids_margin_test PRIVATE include)
-  add_test(NAME mmq_ids_margin_test COMMAND mmq_ids_margin_test)
+  # the chunk a prompt piece below the walk floor lends its buffers for (the staged layout, not the rounded chunk's streamed one): header-only rule, no GPU
+  add_executable(loan_rules_test tests/prefill/loan_rules_test.cpp)
+  target_include_directories(loan_rules_test PRIVATE include)
+  add_test(NAME loan_rules_test COMMAND loan_rules_test)
+  add_executable(fused_tile_rule_test tests/prefill/fused_tile_rule_test.cpp)
+  target_include_directories(fused_tile_rule_test PRIVATE include)
+  add_test(NAME fused_tile_rule_test COMMAND fused_tile_rule_test)
+  add_executable(fused_tq_default_test tests/prefill/fused_tq_default_test.cpp)
+  target_include_directories(fused_tq_default_test PRIVATE include)
+  add_test(NAME fused_tq_default_test COMMAND fused_tq_default_test)
+  add_executable(fp16_rows_rule_test tests/prefill/fp16_rows_rule_test.cpp)
+  target_include_directories(fp16_rows_rule_test PRIVATE include)
+  add_test(NAME fp16_rows_rule_test COMMAND fp16_rows_rule_test)
+  add_executable(staged_fo_rule_test tests/prefill/staged_fo_rule_test.cpp)
+  target_include_directories(staged_fo_rule_test PRIVATE include)
+  add_test(NAME staged_fo_rule_test COMMAND staged_fo_rule_test)
+  add_executable(share_own_rule_test tests/prefill/share_own_rule_test.cpp)
+  target_include_directories(share_own_rule_test PRIVATE include)
+  add_test(NAME share_own_rule_test COMMAND share_own_rule_test)
+  add_executable(copy_events_test tests/prefill/copy_events_test.cpp)
+  target_include_directories(copy_events_test PRIVATE include)
+  add_test(NAME copy_events_test COMMAND copy_events_test)
+  # how the prompt path's K/V append reaches the host copy under KV streaming: the switch both ways, the backend defaults, no pool (no GPU)
+  add_executable(kv_host_dma_test tests/core/kv_host_dma_test.cpp)
+  target_include_directories(kv_host_dma_test PRIVATE include)
+  add_test(NAME kv_host_dma_test COMMAND kv_host_dma_test)
   # STRATA_SELECT_TWO_PASS: the bound between the single-pass and 3xTF32 QSA block scores and the cut-off rule that
   # keeps the selection (header-only, no GPU)
   add_executable(qsa_two_pass_test tests/prefill/qsa_two_pass_test.cpp)
@@ -328,37 +367,8 @@ target_link_libraries(strata_kernels_cpu PUBLIC Threads::Threads)
 
 # ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
 #
-# The CPU computes a native expert with ggml-cpu's own dot products (`ggml_get_type_traits_cpu`), so an IQ
-# weight means exactly what it means in llama.cpp.  ggml is built static from a llama.cpp checkout: a local one
-# with -DSTRATA_GGML_DIR=..., otherwise the pinned upstream commit (third_party/ggml/VERSION.txt).
-set(STRATA_GGML_DIR "" CACHE PATH "llama.cpp checkout to take ggml from (empty: fetch the pinned commit)")
-if(STRATA_ORCA_Q4KS_MMQ AND NOT STRATA_NATIVE_EXPERTS)
-  message(FATAL_ERROR "STRATA_ORCA_Q4KS_MMQ requires STRATA_NATIVE_EXPERTS=ON for GGML sources")
-endif()
+# renza: CPU experts use the quant layer shared with DeepSeek.
 if(STRATA_NATIVE_EXPERTS)
-  enable_language(C)
-  set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-  set(GGML_STATIC ON CACHE BOOL "" FORCE)
-  set(GGML_CUDA OFF CACHE BOOL "" FORCE)
-  set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
-  set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
-  set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-  set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-  set(GGML_NATIVE ON CACHE BOOL "" FORCE)
-  if(STRATA_GGML_DIR)
-    add_subdirectory(${STRATA_GGML_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
-  else()
-    include(FetchContent)
-    FetchContent_Declare(strata_llamacpp
-      GIT_REPOSITORY https://github.com/ggml-org/llama.cpp.git
-      GIT_TAG 3cf03257f219afbe7334045ff7c6a06ac68c627d
-      GIT_SHALLOW FALSE)
-    FetchContent_GetProperties(strata_llamacpp)
-    if(NOT strata_llamacpp_POPULATED)
-      FetchContent_Populate(strata_llamacpp)
-    endif()
-    add_subdirectory(${strata_llamacpp_SOURCE_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
-  endif()
   # part of strata_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
   # one-pass static linking has no cycle to resolve)
   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
@@ -369,48 +379,32 @@ if(STRATA_NATIVE_EXPERTS)
   set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   set_property(SOURCE src/kernels/cpu/iq_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_strata_avxvnni})
-  target_link_libraries(strata_kernels_cpu PUBLIC ggml-cpu ggml-base)
+  target_link_libraries(strata_kernels_cpu PUBLIC strata_quant)
   target_compile_definitions(strata_kernels_cpu PUBLIC STRATA_NATIVE_EXPERTS=1)
-  set(_strata_mmq_types q2_0 iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q8_0)
-  # #296: OrcaRouter Q4_K_S's Q5_0 experts (Q4_K and Q5_1 come with STRATA_MMQ_KQUANTS on CUDA, S5's branch)
-  if(STRATA_ORCA_Q4KS_MMQ)
-    list(APPEND _strata_mmq_types q5_0)
+  if(STRATA_BUILD_TESTS)
+    add_executable(pool_determinism src/kernels/cpu/pool_determinism.cpp)
+    target_link_libraries(pool_determinism PRIVATE strata_kernels_cpu)
+    add_test(NAME pool_determinism COMMAND pool_determinism --reps 20)
   endif()
   if(STRATA_ENABLE_CUDA)
-    # prompt-speed plan step 2b: llama.cpp's MMQ kernels (ggml-cuda, MIT) for the prompt path's experts, compiled
-    # from the same checkout as ggml above - only mmq.cuh's instances for the packs' types and the quantizer, with
-    # the few host symbols of ggml-cuda.cu they use in src/prefill/ggml_cuda_host.cu
-    if(STRATA_GGML_DIR)
-      set(_strata_gg ${STRATA_GGML_DIR}/ggml)
-    else()
-      set(_strata_gg ${strata_llamacpp_SOURCE_DIR}/ggml)
-    endif()
-    set(_strata_mmq ${_strata_gg}/src/ggml-cuda)
-    # #136: the Q2_0 pack's prompt experts on Strata's own int8 kernels (moe_fused.cu, opt-in STRATA_PF_FUSED=1; CUDA
-    # only: an sm_75 device or an sm_75-only build reports them unavailable)
-    add_library(strata_mmq STATIC src/prefill/moe_mmq.cu src/prefill/moe_iq4_w4a8.cu src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu
-                src/prefill/ggml_cuda_host.cu ${_strata_mmq}/quantize.cu)
-    set(_strata_mmq_cuda_types ${_strata_mmq_types})
-    foreach(_t IN LISTS _strata_mmq_cuda_types)
-      target_sources(strata_mmq PRIVATE ${_strata_mmq}/template-instances/mmq-instance-${_t}.cu)
-    endforeach()
-    target_include_directories(strata_mmq PRIVATE ${_strata_gg}/include ${_strata_gg}/src ${_strata_mmq}
-                               PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_options(strata_mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
-    # GGML's CUDA error reporting calls cuGetErrorString from the driver API.
-    target_link_libraries(strata_mmq PUBLIC ggml-base ${_strata_gpu_runtime_target})
-    target_link_libraries(strata_mmq PUBLIC CUDA::cuda_driver)
-    if(STRATA_MMQ_KQUANTS)
-      target_compile_definitions(strata_mmq PRIVATE STRATA_MMQ_KQUANTS=1)
-    endif()
-    if(STRATA_ORCA_Q4KS_MMQ)
-      target_compile_definitions(strata_mmq PRIVATE STRATA_ORCA_Q4KS_MMQ=1)
-    endif()
-    target_link_libraries(strata_prefill PUBLIC strata_mmq)
-    target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_MMQ=1 STRATA_PREFILL_FUSED=1)
+    # #136: the prompt experts on Strata's own int8 kernels (moe_fused.cu, moe_fused_iq.cu; CUDA only: an sm_75 device or
+    # an sm_75-only build reports them unavailable)
+    add_library(strata_pf_own STATIC src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu)
+    target_include_directories(strata_pf_own PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_include_directories(strata_pf_own PRIVATE ../strata-dsv41/include) # renza: Strata quant tables
+    target_compile_options(strata_pf_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+    target_link_libraries(strata_pf_own PUBLIC ${_strata_gpu_runtime_target})
+    target_link_libraries(strata_prefill PUBLIC strata_pf_own)
+    target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_FUSED=1)
     if(STRATA_BUILD_TESTS)
-      add_executable(prefill_iq4_w4a8_test EXCLUDE_FROM_ALL tests/cuda/prefill_iq4_w4a8_test.cu)
-      target_link_libraries(prefill_iq4_w4a8_test PRIVATE strata_mmq ggml-base ${_strata_gpu_runtime_target})
+      # renza: exercise the native gate without a device; a failed device query alone must not pass the test.
+      add_executable(fused_gate_test EXCLUDE_FROM_ALL tests/prefill/fused_gate_test.cpp)
+      target_link_libraries(fused_gate_test PRIVATE strata_pf_own)
+      target_link_options(fused_gate_test PRIVATE -Wl,--wrap=cudaGetDevice -Wl,--wrap=cudaGetLastError
+                          -Wl,--wrap=cudaDeviceGetAttribute -Wl,--wrap=getenv)
+      add_test(NAME fused_gate_test COMMAND fused_gate_test)
+      add_executable(prefill_fused_iq_test EXCLUDE_FROM_ALL tests/cuda/prefill_fused_iq_test.cpp)
+      target_link_libraries(prefill_fused_iq_test PRIVATE strata_pf_own strata_quant ${_strata_gpu_runtime_target}) # renza: quant reference
     endif()
   endif()
 endif()

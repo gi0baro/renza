@@ -1,7 +1,7 @@
 // include/strata/prefill/moe_fused.hpp - #136 (prompt speed): the routed experts of a Q2_0 pack in the prompt path on
-// Strata's own int8 tensor-core kernels, opt-in with STRATA_PF_FUSED=1 (NVIDIA sm_80 and newer).
+// Strata's own int8 tensor-core kernels (NVIDIA sm_80 and newer; renza: the default, STRATA_PF_FUSED=0 turns them off).
 //
-// The MMQ path (moe_mmq.hpp) per MoE layer: a host sync to group the (token, k) pairs by expert, a gather of each
+// llama.cpp's MMQ path (no longer built in renza) per MoE layer: a host sync to group the (token, k) pairs by expert, a gather of each
 // expert into a 16-expert group buffer, then per group the q8_1 activations of every routed slot, gate/up, SwiGLU,
 // the q8_1 of H and down - five passes over per-slot buffers.  Here:
 //   - the activations are rounded to int8 once per TOKEN (not per slot), with a scale per 32 values;
@@ -25,13 +25,13 @@ constexpr int kTileRows = 64;
 /// Experts per launch: their blob pointers travel in the launch's parameters (1 KB).
 constexpr int kMaxBatch = 128;
 
-/// This build has the kernels (a CUDA build; HIP and builds without MMQ do not).
+/// This build has the kernels (a CUDA build).
 bool built();
 /// built(), and the current device is sm_80 or newer (mma.sync with s8 operands at m16n8k32).
 bool available();
 /// available(), unless STRATA_PF_FUSED=0 (read once): the Q2_0 pack's fused experts, on by default since 0.1.36.
 bool enabled();
-/// STRATA_PF_FUSED=1 given explicitly, and available(): the native IQ packs' fused kernels (opt-in).
+/// STRATA_PF_FUSED unset or 1 (renza: no MMQ to go back to), and available(): the native IQ packs' fused kernels.
 bool requested();
 
 /// Bytes of `rows` activation rows of `cols` values (a multiple of 64) in the kernels' int8 form: per 64 values 64
@@ -48,6 +48,12 @@ void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* st
 /// `src[row]` = its token (i / k).  The order of the rows within an expert is not fixed; no output depends on it.
 void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, int32_t* slot, int32_t* src,
            void* stream);
+
+/// The tables of one GATHERED group (the layer-major walk's): its experts get the local indices 0..n_expert-1, expert e
+/// the rows [bounds[e], bounds[e + 1]) of the group (`bounds` on the device, n_expert + 1 ints, bounds[0] = 0, rows
+/// sorted by expert).  The row's token is the caller's (`src` of experts_native); the outputs go to the group's rows.
+/// `scratch`: group_bytes(bounds[n_expert], n_expert).
+void group_bounds(const int32_t* bounds, int n_expert, void* scratch, void* stream);
 
 /// Experts [e0, e1) of one layer (e1 - e0 <= kMaxBatch); blob[e - e0]: the Strata Q2_0 blob of expert e on the
 /// device (16-byte aligned), read only for an expert with rows.

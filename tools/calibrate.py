@@ -12,8 +12,8 @@
 The command is the full renza command line, its engine part after its own `--`. A setting is a flag or an
 environment variable of the engine. The tool starts the command once per measurement (the candidate's flags replaced,
 or added if absent, the rest as given; the candidate's variables set in the server's environment, the rest of the
-environment inherited), waits for /v1/models, sends greedy streamed chat completions with thinking off, and stops the
-server before the next start. URL, port and API key come from the command's --host, --port and --api-key.
+environment inherited; every Qwen start also gets STRATA_NO_ARENA_THP=1, QWEN_TEST_ENV), waits for /v1/models, sends
+greedy streamed chat completions with thinking off, and stops the server before the next start. URL, port and API key come from the command's --host, --port and --api-key.
 
 The command's model GGUF selects the procedure by its general.architecture: mistral5 runs NemoChonk's procedure,
 deepseek41 DeepSeek's, otherwise Qwen's. --phase decode tunes decode speed, prefill the time to read prompts.
@@ -76,18 +76,17 @@ reused + X read in T ms`; lower is better (every comparison below is on that tot
 the growing conversation's first turn included, and the later turns apart, read tokens over ms). Each candidate
 alone against the phase's base (the first start, reused):
   1. STRATA_SELECT_TWO_PASS unset (off) / 1.
-  2. STRATA_IQ4_W4A8 unset (off) / 1 (the IQ4_XS and IQ4_NL products) / 2 (the IQ4_NL down products only).
-  3. STRATA_PREFILL_CPU_SHARE unset (the engine's default: on where it arms it) / 0 (off); if 0 is not faster and the
+  2. STRATA_PREFILL_CPU_SHARE unset (the engine's default: on where it arms it) / 0 (off); if 0 is not faster and the
      base's log shows the share on, a climb of STRATA_PREFILL_CPU_SHARE_MAX from the limit that log gives (3072 on
      this machine) in steps of 1024 (at least 1024), with the decode phase's climb rules.
-  4. STRATA_NV_CHUNK unset (chunks up to 32768) / 16 (16384) / 0 (8192).
-The two-pass scores and the W4A8 kernel give the same output bits: each is kept when it is not slower than what it is
-compared with (its total prompt time at most the other's). The CPU share and the chunk ceiling change the rounding:
+  3. STRATA_NV_CHUNK unset (chunks up to 32768) / 16 (16384) / 0 (8192).
+The two-pass scores give the same output bits: they are kept when not slower than what they are compared with (the
+total prompt time at most the other's). The CPU share and the chunk ceiling change the rounding:
 each is kept when faster, and the final confirmation asks them for more than MIN_GAIN. Combination as decode step 5
-with these rules: each step's winner that beat the base (two-pass, W4A8: was not slower), highest gain first, added one
-at a time; an addition stays when the set is faster with it (two-pass, W4A8: not slower). Each knob is one pick
+with these rules: each step's winner that beat the base (two-pass: was not slower), highest gain first, added one
+at a time; an addition stays when the set is faster with it (two-pass: not slower). Each knob is one pick
 (the CPU share and its _MAX together). Leave-one-out confirmation as in decode: one start of the final combination
-minus each pick, against the combination's reused measurement. Two-pass and W4A8 stay when the set with the pick is
+minus each pick, against the combination's reused measurement. Two-pass stays when the set with the pick is
 not slower; every other pick needs more than MIN_GAIN. Failed picks are removed together, with no further rounds.
 Then a fresh start of the base and one of the confirmed set, back to back: any non-identical pick in the set asks
 for more than MIN_GAIN over the base; only identical picks ask for not slower. Otherwise the result is the base.
@@ -221,10 +220,10 @@ WARM_UP_PROMPTS = (
     "Summarise the causes of the French Revolution in one paragraph.",
     "Write a shell one-liner that counts the lines of every .py file in a tree, and explain it.",
 )
-# the prefill knobs; two-pass and W4A8 keep the output bits (qsa_two_pass.hpp's bound, MMQ's bits), the others not
-TWO_PASS, W4A8 = "STRATA_SELECT_TWO_PASS", "STRATA_IQ4_W4A8"
+# the prefill knobs; two-pass keeps the output bits (qsa_two_pass.hpp's bound), the others not
+TWO_PASS = "STRATA_SELECT_TWO_PASS"
 CPU_SHARE, CPU_SHARE_MAX, NV_CHUNK = "STRATA_PREFILL_CPU_SHARE", "STRATA_PREFILL_CPU_SHARE_MAX", "STRATA_NV_CHUNK"
-IDENTICAL = (TWO_PASS, W4A8)
+IDENTICAL = (TWO_PASS,)
 SHARE_MAX_STEP, SHARE_MAX_LOW = 1024, 1024     # the engine takes no limit below 1024 (prefill.cpp cpu_share_max)
 NV_CHUNKS = {"16": 16384, "0": 8192}           # STRATA_NV_CHUNK -> the chunk ceiling (nv_chunk.hpp); unset: 32768
 # the prefill workload: the text, renza's own sources (relative to the repository), and its sizes in tokens
@@ -255,8 +254,12 @@ SHARE_ON = re.compile(r"the CPU share is ON by default for prompt chunks up to (
 CHUNK_CEILING = re.compile(r"--prefill auto may take chunks up to (\d+)")
 TUNED = ("--pcie-frac", "--spec-min-p", "--pool-workers", *ADAPT_FLAGS)
 DECODE_VARIABLES = (ADAPT_FETCH, FETCH_MIN, FETCH_MARGIN)
-PREFILL_VARIABLES = (TWO_PASS, W4A8, CPU_SHARE, CPU_SHARE_MAX, NV_CHUNK)
+PREFILL_VARIABLES = (TWO_PASS, CPU_SHARE, CPU_SHARE_MAX, NV_CHUNK)
 KV_DISK_FLAGS = ("--kv-disk-dir", "--kv-disk-space-mb")
+# Test runs restart the engine many times, and a Qwen start that asks for transparent huge pages for its pinned arena on
+# fragmented memory can take minutes: every Qwen start of this tool and of the tools built on it skips the request (the
+# presets do not). A setting of the run wins.
+QWEN_TEST_ENV = {"STRATA_NO_ARENA_THP": "1"}
 HOT_EXP, ENGRAM_CACHE = "DS4_DSPARK_HOT_EXP", "DS4_ENGRAM_CACHE_MB"
 CPU_THREADS, PREFILL_CHUNK = "--cpu-threads", "--prefill-chunk"
 DS_DECODE_STEPS = (HOT_EXP, CPU_THREADS, ENGRAM_CACHE)
@@ -529,6 +532,7 @@ def estimated_tokens(text: str) -> int:
 
 class Phase:
     server_flags = ()
+    test_env = QWEN_TEST_ENV
 
     def command(self, settings: dict[str, str]) -> list[str]:
         flags = flags_of(settings)
@@ -590,6 +594,7 @@ class Decode(Phase):
 class DeepSeekDecode(Decode):
     base_label = "base"
     server_flags = (PREFILL_CHUNK,)
+    test_env = {}
     start_seconds = DS_START_SECONDS
     warm_up_seconds, answer_seconds = WARM_UP_MAX_NEW / DS_DECODE_TPS, MAX_NEW / DS_DECODE_TPS
 
@@ -673,6 +678,7 @@ class Prefill(Phase):
 
 class DeepSeekPrefill(Prefill):
     server_flags = (PREFILL_CHUNK,)
+    test_env = {}
     start_seconds = DS_START_SECONDS
     cold_tps, turn_tps, answer_seconds = 1500.0, 500.0, PREFILL_MAX_NEW / DS_DECODE_TPS
 
@@ -714,6 +720,7 @@ class DeepSeekCombined(DeepSeekPrefill):
 
 class NanoDecode(Decode):
     start_seconds = NC_START_SECONDS
+    test_env = {}
     warm_up_seconds, answer_seconds = WARM_UP_MAX_NEW / NC_DECODE_TPS, MAX_NEW / NC_DECODE_TPS
 
     def warm_ups(self, settings, first):
@@ -722,6 +729,7 @@ class NanoDecode(Decode):
 
 class NanoWorkload(Prefill):
     start_seconds = NC_START_SECONDS
+    test_env = {}
     cold_tps, turn_tps, answer_seconds = 1900.0, 1000.0, PREFILL_MAX_NEW / NC_DECODE_TPS
 
     def __init__(self, server, engine, workload, writing=True, reading=True):
@@ -846,7 +854,7 @@ class Server:
         began = time.monotonic()
         self.starts += 1
         log: list[str] = []
-        proc = subprocess.Popen(phase.command(settings), env=self.env | variables_of(settings),
+        proc = subprocess.Popen(phase.command(settings), env=self.env | phase.test_env | variables_of(settings),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
 
         def read():
@@ -992,7 +1000,7 @@ class DryRun:
         self.starts += 1
         self.seconds[phase.name] = self.seconds.get(phase.name, 0.0) + phase.estimate(settings, self.starts == 1)
         self.counts[phase.name] = self.counts.get(phase.name, 0) + 1
-        env = (self.deepseek_env or {}) | variables_of(settings)
+        env = (self.deepseek_env or {}) | phase.test_env | variables_of(settings)
         variables = [f"{k}={v}" for k, v in env.items()]
         print(f"{self.starts:3d} {phase.name} {step} {label}: {shlex.join(variables + phase.command(settings))}")
         value = DRY_RUN_GAIN ** self.starts
@@ -1028,7 +1036,7 @@ def prefill_defaults(log: list[str]) -> dict[str, tuple[str | None, str]]:
     """Each prefill setting's default and its source, from the base start's log where it says."""
     share = [m[1] for line in log if (m := SHARE_ON.search(line))]
     chunk = [m[1] for line in log if (m := CHUNK_CEILING.search(line))]
-    return {TWO_PASS: ("unset", "engine default: off"), W4A8: ("unset", "engine default: off"),
+    return {TWO_PASS: ("unset", "engine default: off"),
             CPU_SHARE: ("unset", "base log: on by default" if share else "base log: not armed (no line)"),
             CPU_SHARE_MAX: (share[0] if share else None, "base log" if share else "unknown: the share is off"),
             NV_CHUNK: ("unset", f"base log: chunks up to {chunk[0]}" if chunk else "base log: no NVIDIA line (8192)")}
@@ -1153,9 +1161,6 @@ def calibrate_prefill(runner, phase: Prefill) -> tuple[list[dict], dict, dict[st
     step = discrete_step(runner, phase, base, TWO_PASS, {"1": "1"}, identical=True)
     step["seconds"] += base_seconds
     step["name"] = f"{TWO_PASS} unset / 1 (same output: kept when not slower)"
-    steps.append(step)
-    step = discrete_step(runner, phase, base, W4A8, {"1": "1", "2": "2"}, identical=True)
-    step["name"] = f"{W4A8} unset / 1 / 2 (same output: kept when not slower)"
     steps.append(step)
     step = discrete_step(runner, phase, base, CPU_SHARE, {"0": "0"})
     step["name"] = f"{CPU_SHARE} unset (on) / 0"
@@ -1648,6 +1653,8 @@ def main():
     inherited = {k: v for k, v in env.items() if k in all_variables}
     if inherited:
         print("kept from the environment (not tuned in this run): " + shown(inherited))
+    if not deepseek:
+        print("every start (a test run): " + shown(QWEN_TEST_ENV))
     if prefill or walk:
         removed = [(f, v) for f in KV_DISK_FLAGS if (v := flag_value(server, f)) is not None]
         if removed:

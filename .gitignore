@@ -1,5 +1,4 @@
 upstream/strata-0.1.45/
-third_party/llama.cpp/
 build/
 build-*/
 __pycache__/
