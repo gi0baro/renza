@@ -90,3 +90,7 @@ target_link_libraries(renza_strata_dsv41 PUBLIC CUDA::cudart PRIVATE strata_quan
 
 add_executable(renza-dsv41-engine EXCLUDE_FROM_ALL src/dsv41/ds4_main.cpp)
 target_link_libraries(renza-dsv41-engine PRIVATE renza_strata_dsv41)
+
+add_executable(renza-dsv41-nll EXCLUDE_FROM_ALL renza_dsv41_nll.cpp)
+target_include_directories(renza-dsv41-nll PRIVATE src/dsv41)
+target_link_libraries(renza-dsv41-nll PRIVATE renza_strata_dsv41)

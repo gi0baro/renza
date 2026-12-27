@@ -737,6 +737,8 @@ struct Chunk {
     uint16_t *x16 = nullptr, *qr16 = nullptr, *o16 = nullptr, *oa16 = nullptr, *lat16 = nullptr, *sh16 = nullptr,
              *h16 = nullptr, *eg_x16 = nullptr, *ext = nullptr, *w16 = nullptr, *emb = nullptr;
     size_t w16_elems = 0;
+    uint8_t *attn_scratch = nullptr, *moe_scratch = nullptr;
+    size_t attn_scratch_bytes = 0, moe_scratch_bytes = 0, x_bytes = 0;
     int *ridx = nullptr, *topk = nullptr, *cand = nullptr, *bounds = nullptr, *row_tok = nullptr, *pos = nullptr;
     uint8_t* eg_rows = nullptr;
     int* bounds_pin = nullptr;   // pinned: the sort's bounds, read back
@@ -3976,22 +3978,33 @@ struct Model::Impl {
         if (part & 1) put(c.w16, c.w16_elems);
         const bool fix_here = c.fixed_in_part2 ? ((part & 2) != 0) : ((part & 1) != 0);
         if (fix_here) {
+            const size_t attn_beg = off;
             put(c.q, A * HQ), put(c.o, A * HQ), put(c.o16, A * HQ), put(c.oa, A * OG * g.o_lora);
             put(c.oa16, A * OG * g.o_lora);
+            if (base != nullptr) {
+                c.attn_scratch = base + attn_beg;
+                c.attn_scratch_bytes = off - attn_beg;
+            }
             put(c.iq, AI * g.ix_heads * g.ix_hd), put(c.scores, AI * ss);
             put(c.bm, AI * bm_stride()), put(c.bounds, 2048);
             if (c.has_eg) put(c.eg_x, ES * cols * ehd), put(c.eg_x16, ES * cols * ehd), put(c.eg_kv, ES * (H + 1) * D);
         }
         if (part & 2) {
             put(c.h, Z * H * D), put(c.x, Z * D), put(c.acc, Z * D), put(c.x16, Z * D), put(c.qr, Z * g.q_lora);
+            if (base != nullptr) c.x_bytes = Z * D * sizeof(float);
             put(c.qr16, Z * g.q_lora), put(c.kvr, Z * HD), put(c.ckr, Z * HD), put(c.cgr, Z * HD);
             put(c.latent, (Z + 2) * HD), put(c.lat16, (Z + 2) * HD), put(c.ikr, (Z + 2) * g.ix_hd);
             put(c.ext, ((size_t) g.win + Z) * HD), put(c.iw, Z * 64), put(c.topk, Z * topk_stride());
             put(c.cand, Z * cand_stride()), put(c.mix, Z * 32), put(c.a_pre, Z * 8), put(c.a_post, Z * 8);
             put(c.a_comb, Z * 64), put(c.f_pre, Z * 8), put(c.f_post, Z * 8), put(c.f_comb, Z * 64), put(c.pre, Z * 8);
+            const size_t moe_beg = off;
             put(c.glog, Z * 1024), put(c.ridx, Z * kPicks), put(c.rw, Z * kPicks), put(c.row_tok, Z * kPicks);
             put(c.pos, Z * kPicks), put(c.sg, Z * FF), put(c.su, Z * FF), put(c.sh16, Z * FF), put(c.h16, (Z + kH16Pad) * FF);
             put(c.y, Z * D);
+            if (base != nullptr) {
+                c.moe_scratch = base + moe_beg;
+                c.moe_scratch_bytes = off - moe_beg;
+            }
             if (c.has_first) put(c.emb, Z * D);
             if (c.has_eg) put(c.eg_rows, Z * cols * (eg_rb + ehd / 32));
         }
@@ -4280,6 +4293,30 @@ struct Model::Impl {
             if (!gemm_f16_ex(c, nc, rows, m.k, one, c.w16, m.k, x16, ldx, beta, y + c0, ldy, err)) return false;
         }
         return true;
+    }
+    static void dequant_mat_f16(const x3::Mat& m, uint16_t* dst, cudaStream_t s) {
+        if (m.fmt != 0) gg::rows(m, dst, false, s);
+        else x3::reconstruct_rows(m, dst, false, s);
+    }
+    bool gemm_f16_predecoded(Dev& d, Chunk& c, const uint16_t* w16, int n, int k, const uint16_t* x16, int ldx, int rows,
+                             float* y, int ldy, float beta, std::string& err) {
+        if (rows <= 0) return true;
+        if (gg::iq::use_wmma_dense_gemm() && rows >= 32 &&
+            gg::iq::gemm_f16_f32_wmma(w16, k, x16, ldx, y, ldy, rows, n, k, beta, d.st))
+            return true;
+        const float one = 1.0f;
+        return gemm_f16_ex(c, n, rows, k, one, w16, k, x16, ldx, beta, y, ldy, err);
+    }
+    bool gemm_with_scratch(Dev& d, Chunk& c, const x3::Mat& m, const uint16_t* x16, int ldx, int rows, float* y, int ldy,
+                           float beta, uint8_t* scratch, size_t scratch_bytes, std::string& err) {
+        if (rows <= 0) return true;
+        const size_t need = (size_t) m.n * (size_t) m.k * sizeof(uint16_t);
+        if (scratch != nullptr && need > 0 && need <= scratch_bytes && ((uintptr_t) scratch & 15u) == 0) {
+            uint16_t* w16 = reinterpret_cast<uint16_t*>(scratch);
+            dequant_mat_f16(m, w16, d.st);
+            return gemm_f16_predecoded(d, c, w16, m.n, m.k, x16, ldx, rows, y, ldy, beta, err);
+        }
+        return gemm(d, c, m, x16, ldx, rows, y, ldy, beta, err);
     }
     // ---- the busy experts (run_set): an expert of many rows as FP16 GEMMs.  The tiles decode its weights again for
     // every 64 of its rows (a prompt's chunk gives a popular expert hundreds); decoded once, to the FP16 values the tiles
@@ -8398,7 +8435,7 @@ struct Model::Impl {
             std::fflush(stderr);
             std::abort();
         }
-        // Finer 32-row blocks for 16-row Q1_0 LUT kernels eliminate tail load imbalance across cores on 1-4 missed experts.
+        // Finer 32-row blocks for 16-row Q1_0 LUT kernels eliminate tail load imbalance; keep 64-row blocks for IQ/K-quant dot_x4/mt.
         const int RB_G = (fm.tg == gg::kTypeQ1_0) ? 32 : 64;
         const int RB_D = (fm.td == gg::kTypeQ1_0) ? 32 : 64;
         const int GB = (FFh + RB_G - 1) / RB_G, DB = (Eh + RB_D - 1) / RB_D;
@@ -9900,6 +9937,7 @@ struct Model::Impl {
         int blocks = 1;           // the fetch kernel's grid (a block a multiprocessor)
         cudaStream_t cs = nullptr;   // (the calibration's pulls)
         unsigned long long* plan2 = nullptr;   // device [kPicks]: the streamed picks' plan (the second gate / up)
+        unsigned long long* wplan2 = nullptr;  // device [kWin * 8]: a verify window's streamed entries alone (Pass 2)
         unsigned *dflag = nullptr, *cflag = nullptr;   // device: the fetch kernel's flags (decode's, the calibration's)
         uint8_t* host_dev = nullptr;           // ln_host as this device addresses it, its slots hstride apart
         size_t hstride = 0;
@@ -10031,8 +10069,8 @@ struct Model::Impl {
             D.stride = stride;
             ln_stride = std::max(ln_stride, stride);
             CK(cudaStreamCreateWithFlags(&D.cs, cudaStreamNonBlocking));
-            if (!dalloc(d, D.plan2, kPicks, err) || !dalloc(d, D.dflag, pcie::kPullFlags, err) ||
-                !dalloc(d, D.cflag, pcie::kPullFlags, err))
+            if (!dalloc(d, D.plan2, kPicks, err) || !dalloc(d, D.wplan2, kWin * 8, err) ||
+                !dalloc(d, D.dflag, pcie::kPullFlags, err) || !dalloc(d, D.cflag, pcie::kPullFlags, err))
                 return false;
             int integ = 0, sms = 0;
             if (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, d.id) != cudaSuccess) cudaGetLastError();
@@ -11452,11 +11490,28 @@ struct Model::Impl {
             uint8_t* host = c.eg_host[slot] + (size_t) l.eg * c.C * per;
             CK(cudaMemcpyAsync(c.eg_rows, host, (size_t) T * per, cudaMemcpyHostToDevice, s));
             CK(cudaEventRecord(c.eg_ev[slot], s));
+            uint16_t* eg_w16 = nullptr;
+            {
+                const size_t eg_need = (size_t) l.eg_wkv.n * (size_t) l.eg_wkv.k * sizeof(uint16_t);
+                uint8_t* scr = c.moe_scratch_bytes >= c.attn_scratch_bytes ? c.moe_scratch : c.attn_scratch;
+                const size_t scr_b = std::max(c.moe_scratch_bytes, c.attn_scratch_bytes);
+                if (scr != nullptr && eg_need > 0 && eg_need <= scr_b &&
+                    (T > 256 || (size_t) l.eg_wkv.n * (size_t) l.eg_wkv.k > c.w16_elems)) {
+                    eg_w16 = reinterpret_cast<uint16_t*>(scr);
+                    dequant_mat_f16(l.eg_wkv, eg_w16, s);
+                }
+            }
             for (int s0 = 0; s0 < T; s0 += 256) {
                 const int ns = std::min(256, T - s0);
                 engram_dequant_tok(c.eg_rows + (size_t) s0 * per, per, cols, ns, ehd, c.eg_x, s, (int) eg_fmt[(size_t) l.eg], eg_rb);
                 x3::rows_f16(c.eg_x, cols * ehd, nullptr, ns, cols * ehd, c.eg_x16, s);
-                if (!gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv, (H + 1) * D, 0.0f, err)) return false;
+                if (eg_w16 != nullptr) {
+                    if (!gemm_f16_predecoded(d, c, eg_w16, l.eg_wkv.n, l.eg_wkv.k, c.eg_x16, cols * ehd, ns, c.eg_kv,
+                                             (H + 1) * D, 0.0f, err))
+                        return false;
+                } else if (!gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv, (H + 1) * D, 0.0f, err)) {
+                    return false;
+                }
                 engram_gate(c.h + (size_t) s0 * H * D, c.eg_kv, l.eg_w, H, D, ns, g.eps, s);
             }
         }
@@ -11563,12 +11618,29 @@ struct Model::Impl {
                     if (!gemm_f16w(c, l.i_wproj, g.ix_heads, D, c.x16, D, T,
                                    1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), c.iw, 64, err))
                         return false;
+                    uint16_t* iqb_w16 = nullptr;
+                    {
+                        const size_t iqb_need = (size_t) l.i_wq_b.n * (size_t) l.i_wq_b.k * sizeof(uint16_t);
+                        uint8_t* scr = c.moe_scratch_bytes >= c.attn_scratch_bytes ? c.moe_scratch : c.attn_scratch;
+                        const size_t scr_b = std::max(c.moe_scratch_bytes, c.attn_scratch_bytes);
+                        if (scr != nullptr && iqb_need > 0 && iqb_need <= scr_b &&
+                            (T > c.AI || (size_t) l.i_wq_b.n * (size_t) l.i_wq_b.k > c.w16_elems)) {
+                            iqb_w16 = reinterpret_cast<uint16_t*>(scr);
+                            dequant_mat_f16(l.i_wq_b, iqb_w16, s);
+                        }
+                    }
                     for (int a0 = 0; a0 < T; a0 += c.AI) {
                         const int na = std::min(c.AI, T - a0);
                         const int64_t pa = p0 + a0;
-                        if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.iq,
-                                  g.ix_heads * g.ix_hd, 0.0f, err))
+                        if (iqb_w16 != nullptr) {
+                            if (!gemm_f16_predecoded(d, c, iqb_w16, l.i_wq_b.n, l.i_wq_b.k,
+                                                     c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.iq,
+                                                     g.ix_heads * g.ix_hd, 0.0f, err))
+                                return false;
+                        } else if (!gemm(d, c, l.i_wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.iq,
+                                         g.ix_heads * g.ix_hd, 0.0f, err)) {
                             return false;
+                        }
                         Finish fi;
                         fi.rd = g.rd;
                         fi.pos = (int) pa;
@@ -11647,9 +11719,54 @@ struct Model::Impl {
         prof_mark(d, 7);
         // the attention in slabs: q, the sparse attention, wo_a, wo_b (this member's share) into acc
         if (NHL == 0) CK(cudaMemsetAsync(c.acc, 0, (size_t) T * D * sizeof(*c.acc), s));   // (no heads)
+        uint16_t* wqb_w16 = nullptr;
+        uint16_t* woa_w16[64] = {};
+        bool defer_wob = false;
+        uint16_t* oa16_all = nullptr;
+        // Reuse dead MoE scratch (c.glog..c.y, 204.5 MiB at C=4096) + dead c.x (80 MiB) to dequant wq_b, wo_a[0..OG-1],
+        // and wo_b ONCE per layer instead of once per attention slab (16x less dequant traffic, 0 extra VRAM).
+        if (NHL > 0 && c.moe_scratch != nullptr) {
+            const size_t wq_bytes = align256((size_t) l.wq_b.n * (size_t) l.wq_b.k * sizeof(uint16_t));
+            if (wq_bytes > 0 && wq_bytes <= c.moe_scratch_bytes &&
+                (T > c.A || (size_t) l.wq_b.n * (size_t) l.wq_b.k > c.w16_elems)) {
+                wqb_w16 = reinterpret_cast<uint16_t*>(c.moe_scratch);
+                dequant_mat_f16(l.wq_b, wqb_w16, s);
+                if (T > c.A && OG > 0 && OG <= 64) {
+                    size_t off_woa = wq_bytes;
+                    bool fits_woa = true;
+                    for (int gi = 0; gi < OG; ++gi) {
+                        const size_t gb = align256((size_t) l.wo_a[gi].n * (size_t) l.wo_a[gi].k * sizeof(uint16_t));
+                        if (gb == 0 || off_woa + gb > c.moe_scratch_bytes) {
+                            fits_woa = false;
+                            break;
+                        }
+                        off_woa += gb;
+                    }
+                    if (fits_woa) {
+                        size_t cur = wq_bytes;
+                        for (int gi = 0; gi < OG; ++gi) {
+                            woa_w16[gi] = reinterpret_cast<uint16_t*>(c.moe_scratch + cur);
+                            dequant_mat_f16(l.wo_a[gi], woa_w16[gi], s);
+                            cur += align256((size_t) l.wo_a[gi].n * (size_t) l.wo_a[gi].k * sizeof(uint16_t));
+                        }
+                    }
+                }
+            }
+            const size_t oa16_bytes = (size_t) T * (size_t) OG * (size_t) g.o_lora * sizeof(uint16_t);
+            if (T > c.A && c.x != nullptr && oa16_bytes <= c.x_bytes) {
+                defer_wob = true;
+                oa16_all = reinterpret_cast<uint16_t*>(c.x);
+            }
+        }
         for (int a0 = 0; a0 < T && NHL > 0; a0 += c.A) {
             const int na = std::min(c.A, T - a0);
-            if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err)) return false;
+            if (wqb_w16 != nullptr) {
+                if (!gemm_f16_predecoded(d, c, wqb_w16, l.wq_b.n, l.wq_b.k, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora,
+                                         na, c.q, HQ, 0.0f, err))
+                    return false;
+            } else if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err)) {
+                return false;
+            }
             Finish fr;
             fr.rd = g.rd;
             fr.pos = (int) (p0 + a0);
@@ -11680,13 +11797,37 @@ struct Model::Impl {
             if (a0 == 0 && na == T) dump_sub(d, "o_fin", l.il, p0, T, c.o, (size_t) T * HQ * 4);
             x3::rows_f16(c.o, HQ, nullptr, na, HQ, c.o16, s);
             const int per = HQ / OG;
-            for (int gi = 0; gi < OG; ++gi)
-                if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
-                          OG * g.o_lora, 0.0f, err))
+            for (int gi = 0; gi < OG; ++gi) {
+                if (woa_w16[gi] != nullptr) {
+                    if (!gemm_f16_predecoded(d, c, woa_w16[gi], l.wo_a[gi].n, l.wo_a[gi].k,
+                                             c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
+                                             OG * g.o_lora, 0.0f, err))
+                        return false;
+                } else if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
+                                 OG * g.o_lora, 0.0f, err)) {
                     return false;
-            x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
-            if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
-            if (a0 == 0 && na == T) dump_sub(d, "ao", l.il, p0, T, c.acc, (size_t) T * D * 4);
+                }
+            }
+            if (defer_wob) {
+                x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora,
+                             oa16_all + (size_t) a0 * OG * g.o_lora, s);
+            } else {
+                x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
+                // Single-slab path (T <= c.A): wqb_w16 is now dead so c.moe_scratch can host wo_b in 1 piece.
+                if (a0 + c.A >= T) {
+                    if (!gemm_with_scratch(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f,
+                                           c.moe_scratch, c.moe_scratch_bytes, err))
+                        return false;
+                } else if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) {
+                    return false;
+                }
+                if (a0 == 0 && na == T) dump_sub(d, "ao", l.il, p0, T, c.acc, (size_t) T * D * 4);
+            }
+        }
+        if (NHL > 0 && defer_wob) {
+            if (!gemm_with_scratch(d, c, l.wo_b, oa16_all, OG * g.o_lora, T, c.acc, D, 0.0f,
+                                   c.moe_scratch, c.moe_scratch_bytes, err))
+                return false;
         }
         if (nm > 1) allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
         dump_sub(d, "h_in", l.il, p0, T, c.h, (size_t) T * H * D * 4);
@@ -11698,7 +11839,17 @@ struct Model::Impl {
         hc_split(c.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, c.f_pre, c.f_post, c.f_comb, s);
         hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
         x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
-        gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
+        if (T >= 32 && c.blas != nullptr) {
+            const float one = 1.0f, zero = 0.0f;
+            if (cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one, l.gate_w, D, c.x, D, &zero, c.glog,
+                            1024) != CUBLAS_STATUS_SUCCESS) {
+                err = "cublasSgemm (MoE router gate)";
+                return false;
+            }
+        } else
+        {
+            gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
+        }
         for (int r0 = 0; r0 < T; r0 += kVlRows) {   // (route()'s image bits cover kVlRows rows a call)
             const int nr = std::min(kVlRows, T - r0);
             VlBits vb;
@@ -11711,12 +11862,14 @@ struct Model::Impl {
         moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
         prof_mark(d, 10);
-        // the shared expert into acc while the host waits for the bounds
-        if (!gemm(d, c, l.s1, c.x16, D, T, c.sg, FF, 0.0f, err) || !gemm(d, c, l.s3, c.x16, D, T, c.su, FF, 0.0f, err))
+        // the shared expert into acc while the host waits for the bounds (dead c.attn_scratch avoids 2-piece slicing)
+        if (!gemm_with_scratch(d, c, l.s1, c.x16, D, T, c.sg, FF, 0.0f, c.attn_scratch, c.attn_scratch_bytes, err) ||
+            !gemm_with_scratch(d, c, l.s3, c.x16, D, T, c.su, FF, 0.0f, c.attn_scratch, c.attn_scratch_bytes, err))
             return false;
         swiglu(c.sg, c.su, T * FF, g.lim, c.sg, s);
         x3::rows_f16(c.sg, FF, nullptr, T, FF, c.sh16, s);
-        if (!gemm(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, err)) return false;
+        if (!gemm_with_scratch(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, c.attn_scratch, c.attn_scratch_bytes, err))
+            return false;
         prof_mark(d, 2);
         // the expert stream's copies keep going while the device runs this layer's attention, routing and shared expert:
         // the next items (this layer's likely experts, queued when the layer before routed) go out as they are ready and
@@ -11876,18 +12029,26 @@ struct Model::Impl {
     }
 
     // a chunk's hand-off between groups: h | pre | topk | cand of a chunk of T rows
-    Xfer chunk_xfer(uint8_t* host, Chunk& c, int T, bool put) const {
+    // next_il >= 0: skip topk when the next layer recomputes it (or before the first indexer), and skip cand
+    // when the candidate source layer has not run yet (e.g. DeepSeek-V4.1 layer 20 > split 10 -> saves 268 MB/32K).
+    Xfer chunk_xfer(uint8_t* host, Chunk& c, int T, bool put, int next_il = -1) const {
         const size_t nh = (size_t) T * g.hc * g.dim * 4, np = (size_t) T * 8 * 4, nk = (size_t) T * topk_stride() * 4,
                      nc = (size_t) T * cand_stride() * 4;
+        const bool need_topk = next_il < 0 ||
+                               (next_il < (int) L.size() && !L[(size_t) next_il].ix_src && !g.ix_src.empty() &&
+                                g.ix_src.front() < next_il);
+        const bool need_cand = next_il < 0 || (g.cand_src >= 0 && g.cand_src < next_il);
         void* dv[4] = {c.h, c.pre, c.topk, c.cand};
         uint8_t* hv[4] = {host, host + nh, host + nh + np, host + nh + np + nk};
-        const size_t nb[4] = {nh, np, nk, nc};
+        const size_t nb[4] = {nh, np, need_topk ? nk : 0, need_cand ? nc : 0};
         Xfer x;
-        x.n = 4;
+        x.n = 0;
         for (int i = 0; i < 4; ++i) {
-            x.src[i] = put ? (const void*) dv[i] : (const void*) hv[i];
-            x.dst[i] = put ? (void*) hv[i] : dv[i];
-            x.bytes[i] = nb[i];
+            if (nb[i] == 0) continue;
+            x.src[x.n] = put ? (const void*) dv[i] : (const void*) hv[i];
+            x.dst[x.n] = put ? (void*) hv[i] : dv[i];
+            x.bytes[x.n] = nb[i];
+            ++x.n;
         }
         return x;
     }
@@ -12110,8 +12271,13 @@ struct Model::Impl {
             for (int t : run.T) run_n += t;
             c.buffered = run_n <= buf_max;
             if (!c.fl_layers.empty()) {
-                flow_spec(c, 0, c.fl_layers[0], run.T[0]);
-                if (!flow_pump(c, err)) return false;
+                int k0 = 0, il0 = c.fl_layers[0];
+                bool has_flow = !(c.fl_yoco >= 0 && k0 < c.fl_cut_k && il0 >= c.fl_yoco);
+                if (!has_flow) has_flow = flow_next(c, k0, il0, k0, il0);
+                if (has_flow) {
+                    flow_spec(c, k0, il0, fl_rows(c, k0, il0));
+                    if (!flow_pump(c, err)) return false;
+                }
             }
             if (c.lm) return run_dev_layers(di, run, err);
         }
@@ -13042,15 +13208,21 @@ struct Model::Impl {
         }
         return cost;
     }
+    bool yoco_one_gpu() const {
+        for (int il = 0; il < g.nl; ++il)
+            if (L[(size_t) il].nm != 1 || L[(size_t) il].dev != L[0].dev) return false;
+        return true;
+    }
     int yoco_layer() const {
         if (yoco_mode() == 0 || chunk <= 0 || g.nl < 2 || (int) g.ratios.size() < g.nl) return -1;
         int yl = -1;
         for (int il = 0; il < g.nl && yl < 0; ++il)
             if (g.ratios[(size_t) il] == 1) yl = il;
         if (yl <= 0 || !L[(size_t) yl].kv_src) return -1;
+        const bool one = yoco_one_gpu();
+        if (!one) return -1;   // renza: one GPU only (no suffix arm)
         for (int il = 0; il < g.nl; ++il) {
             const Layer& l = L[(size_t) il];
-            if (l.nm != 1 || l.dev != L[0].dev) return -1;
             if (il > yl && (g.ratios[(size_t) il] != 1 || l.kv_src)) return -1;
         }
         return yl;
@@ -13097,18 +13269,28 @@ struct Model::Impl {
         if (inner != nullptr && !inner->empty()) skip = std::min(skip, (int) (inner->front().first - pos) - keep);
         const int a = yl > 0 && skip >= kYocoMin ? skip : 0;
         const int nc = (n + chunk - 1) / chunk, per = (n + nc - 1) / nc;
-        if (std::getenv("DS4_CHUNK_LOG") != nullptr) std::fprintf(stderr, "forward_chunks n %d nc %d per %d yoco %d keep %d skip_rows %d (after %d, first point at row %d)\n", n, nc, per, yl, keep, a,
-                                                       after, inner != nullptr && !inner->empty() ? (int) (inner->front().first - pos) : -1);
         Run run;
-        for (int x = 0; x < n; x += per) {
-            run.p0.push_back(pos + x);
-            run.T.push_back(std::min(per, n - x));
-            run.seq.push_back(++win_seq);
+        int borrow_C = per;
+        if (run.T.empty()) {
+            for (int x = 0; x < n; x += per) {
+                run.p0.push_back(pos + x);
+                run.T.push_back(std::min(per, n - x));
+                run.seq.push_back(++win_seq);
+            }
         }
+        if (std::getenv("DS4_CHUNK_LOG") != nullptr) std::fprintf(stderr, "forward_chunks n %d nc %zu per %d yoco %d keep %d skip_rows %d (after %d, first point at row %d)\n", n, run.T.size(), borrow_C, yl, keep, a,
+                                                       after, inner != nullptr && !inner->empty() ? (int) (inner->front().first - pos) : -1);
         if (a > 0) {
             run.yoco = yl;
-            run.cut_k = a / per;
-            run.cut_r = a - run.cut_k * per;
+            int acc = 0;
+            for (size_t k = 0; k < run.T.size(); ++k) {
+                if (a < acc + run.T[k]) {
+                    run.cut_k = (int) k;
+                    run.cut_r = a - acc;
+                    break;
+                }
+                acc += run.T[k];
+            }
         }
         logits_all = logits_rows > kWin;
         if (logits_all) chunk_logits.resize((size_t) n * g.vocab);
@@ -13117,7 +13299,7 @@ struct Model::Impl {
             ctoks.push_back(ctok(pos + t, tk[t]));
         }
         warm_end();   // (the last prompt's warm-up: this one streams what it needs)
-        if (!borrow_begin(per, err)) return false;
+        if (!borrow_begin(borrow_C, err)) return false;
         struct Lent {   // (every way out: the room handed back once the devices are done with it)
             Impl* p;
             ~Lent() { p->borrow_end(); }
@@ -14342,14 +14524,10 @@ struct Model::Impl {
                 else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
                 if (tlog2) { t_moe_gu += m1 - m0; t_moe_wait += m2 - m1; t_moe_dn += now_ms() - m2; ++t_moe_n; }
             } else {   // each distinct expert read once for the window's tokens
-                // the PCIe lane (a layer that streams, ln_win): the window's experts the host streams pulled into this
-                // GPU's slots, their entries into the plan - the grouping below takes them as VRAM ones
+                // the PCIe lane (a layer that streams, ln_win): overlap VRAM experts ahead of stream_fetch_win so the
+                // GPU runs VRAM gate/up+down while the host reads/streams the rest and runs the CPU lane; then pull
+                // streamed experts into wplan2, compute only those (reusing quantized x), wait for CPU, and combine once.
                 const int lc = ln_win && T <= kWin && lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
-                if (lc >= 0) {
-                    const LaneDev& LD = ln_dev[(size_t) l.dev];
-                    pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
-                                           d.plan_ptr, T, LD.blocks, s);
-                }
                 gf::MoeWin mw;
                 mw.plan_ptr = d.plan_ptr;
                 mw.T = T;
@@ -14358,7 +14536,6 @@ struct Model::Impl {
                 mw.grp_start = d.grp_start;
                 mw.grp_ent = d.grp_ent;
                 mw.n_groups = d.n_groups;
-                gf::moe_win_group(mw, s);
                 x3::WinArgs wa;
                 wa.grp_ptr = d.grp_ptr;
                 wa.grp_start = d.grp_start;
@@ -14384,9 +14561,40 @@ struct Model::Impl {
                 wa.n_embd = D;
                 wa.n_ff = FF;
                 wa.limit = g.lim;
-                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
-                    err = "exl3 win_experts failed";
-                    return false;
+#if !defined(STRATA_METAL) && (defined(__CUDACC__) || defined(STRATA_USE_HIP))
+                if (lc >= 0) {
+                    const LaneDev& LD = ln_dev[(size_t) l.dev];
+                    // Pass 1: VRAM-only experts (overlaps with PCIe reads + CPU lane).
+                    gf::moe_win_group(mw, s);
+                    if (!gg::win_experts_compute(wa, s, true)) {
+                        err = "exl3 win_experts failed";
+                        return false;
+                    }
+                    // Pull streamed experts into d.plan_ptr (VRAM + streamed) and LD.wplan2 (streamed only).
+                    pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
+                                           d.plan_ptr, T, LD.blocks, s, LD.wplan2);
+                    // Pass 2: streamed-only experts (reuses quantized x from Pass 1; disjoint h/part entries).
+                    mw.plan_ptr = LD.wplan2;
+                    gf::moe_win_group(mw, s);
+                    if (!gg::win_experts_compute(wa, s, false)) {
+                        err = "exl3 win_experts failed";
+                        return false;
+                    }
+                    // Wait for CPU lane and combine VRAM + streamed + CPU + shared once (using full d.plan_ptr).
+                    gg::win_experts_finish(wa, s);
+                } else
+#endif
+                {
+                    if (lc >= 0) {
+                        const LaneDev& LD = ln_dev[(size_t) l.dev];
+                        pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
+                                               d.plan_ptr, T, LD.blocks, s);
+                    }
+                    gf::moe_win_group(mw, s);
+                    if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
+                        err = "exl3 win_experts failed";
+                        return false;
+                    }
                 }
             }
             if (lead) st.experts += (int64_t) T * l.k_exp;
