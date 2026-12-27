@@ -59,6 +59,12 @@ uint32_t renza_vision_encoder_embd_dim(const renza_vision_encoder *enc);
 bool renza_vision_encoder_encode(renza_vision_encoder *enc, const uint8_t *encoded, size_t encoded_len,
                                  const renza_vision_lender *lender, renza_vision_rows *out,
                                  char *err, size_t errlen);
+/* What renza_vision_encoder_encode returns for the same bytes, with rows
+ * NULL: decodes the image and sizes it, never touches the card.  Reads only
+ * what is fixed at open, so it may run beside an encode on another thread.
+ * Same error contract as renza_vision_encoder_encode. */
+bool renza_vision_encoder_plan(const renza_vision_encoder *enc, const uint8_t *encoded, size_t encoded_len,
+                               renza_vision_rows *out, char *err, size_t errlen);
 /* For the Qwen lender's release callback: NULL if synchronization succeeded,
  * otherwise the CUDA error. In the latter case the range cannot be reused. */
 const char *renza_vision_encoder_sync_error(void);
@@ -80,6 +86,10 @@ renza_mistral5_vision *renza_mistral5_vision_open(const char *model_path, bool g
 bool renza_mistral5_vision_encode(const renza_mistral5_vision *enc, const uint8_t *encoded,
                                  size_t encoded_len, const renza_vision_lender *lender,
                                  renza_vision_rows *out, char *err, size_t errlen);
+/* renza_mistral5_vision_encode's result without rows (rows NULL), from the
+ * decoded image's dimensions; reads only what is fixed at open, never the card. */
+bool renza_mistral5_vision_plan(const renza_mistral5_vision *enc, const uint8_t *encoded,
+                                size_t encoded_len, renza_vision_rows *out, char *err, size_t errlen);
 void renza_mistral5_vision_close(renza_mistral5_vision *enc);
 
 #ifdef __cplusplus

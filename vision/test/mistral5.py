@@ -130,7 +130,10 @@ def check(directory):
     cmd = [sys.argv[1], '--model', model, '--cpu', image, out]
     lm, tail = language(), vision()
     model.write_bytes(lm + tail)
-    for w, h, gw, gh in ((83, 55, 3, 2), (1, 2, 1, 1), (4000, 3000, 55, 41), (1540, 1540, 55, 55)):
+    # The grid (mistral5_image_grid): above the 1540 side, under one 28-pixel unit, off the unit, half-unit ties.
+    for w, h, gw, gh in ((83, 55, 3, 2), (1, 2, 1, 1), (4000, 3000, 55, 41), (1540, 1540, 55, 55),
+                         (2000, 30, 55, 1), (42, 1600, 1, 55), (1541, 777, 55, 28), (41, 13, 1, 1),
+                         (99, 70, 4, 3), (14, 42, 1, 2)):
         image.write_bytes(png(w, h, gradient=w == 83))
         subprocess.run(cmd, check=True)
         data = out.read_bytes()

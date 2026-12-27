@@ -187,6 +187,7 @@ struct StrataSession {
     bool request_open = false;   // a sync opened a request that nothing has finished yet
     bool pending = false;        // a successful sync was the last call: its last prompt token is still unread
     std::vector<float> pending_rows;   // that sync's image rows, in image order, for a decode that feeds a token
+    std::vector<bool> pending_held;    // per image of that sync: it came without rows (none in pending_rows)
 };
 
 StrataSession* backend(const renza_session* s) { return static_cast<StrataSession*>(s->backend); }
@@ -195,6 +196,7 @@ void clear_pending(StrataSession& b) {
     b.pending = false;
     b.pending_rows.clear();
     b.pending_rows.shrink_to_fit();
+    b.pending_held.clear();
 }
 
 void end_request(StrataSession& b) {
@@ -223,6 +225,38 @@ program::Sampling strata_sampling(const renza_sampling& r) {
     s.penalty_present = r.penalty_present;
     s.seed = r.seed;
     return s;
+}
+
+void describe(const renza_vision_rows& rows, renza_vision_embedding* out) {
+    out->rows = rows.rows;
+    out->token_count = rows.token_count;
+    out->grid_width = rows.grid_width;
+    out->grid_height = rows.grid_height;
+    static_assert(sizeof(out->fingerprint) == sizeof(rows.fingerprint));
+    std::memcpy(out->fingerprint, rows.fingerprint, sizeof(out->fingerprint));
+    // Match ds4_shim.c's fingerprint_key: Strata's conversation cache matches ImageSpan::key.
+    out->key = 0;
+    for (int i = 0; i < 8; ++i) out->key |= (uint64_t) out->fingerprint[i] << (8 * i);
+}
+
+// The image's tokens (vision start, token_count image pads, vision end) and *span; on error nothing changes.
+int place_vision(const renza_engine* e, renza_tokens* prompt, renza_vision_span* span,
+                 const renza_vision_embedding& embedding, char* err, size_t errlen) {
+    if (!backend(e)->engine->has_vision()) {
+        set_err(err, errlen, "this engine was opened without vision");
+        return RENZA_ERROR;
+    }
+    if (embedding.token_count == 0 ||
+        (uint64_t) embedding.grid_width * embedding.grid_height != embedding.token_count) {
+        set_err(err, errlen, "the embedding's rows are not token_count = grid_width x grid_height");
+        return RENZA_ERROR;
+    }
+    renza_tokens_push(prompt, kVisionStart);
+    span->token_start = (uint32_t) prompt->len;
+    for (uint32_t i = 0; i < embedding.token_count; ++i) renza_tokens_push(prompt, (int) program::kImagePad);
+    renza_tokens_push(prompt, kVisionEnd);
+    span->embedding = embedding;
+    return RENZA_OK;
 }
 
 // The bookkeeping after one of Strata's sync results other than kRefused (which changes nothing).
@@ -368,35 +402,39 @@ int strata_engine_vision_encode_memory(renza_engine* e, const uint8_t* encoded, 
         if (!loan.error.empty()) set_err(err, errlen, loan.error);
         return RENZA_ERROR;
     }
-    out->rows = rows.rows;
-    out->token_count = rows.token_count;
-    out->grid_width = rows.grid_width;
-    out->grid_height = rows.grid_height;
-    static_assert(sizeof(out->fingerprint) == sizeof(rows.fingerprint));
-    std::memcpy(out->fingerprint, rows.fingerprint, sizeof(out->fingerprint));
-    // Match ds4_shim.c's fingerprint_key: Strata's conversation cache matches ImageSpan::key.
-    for (int i = 0; i < 8; ++i) out->key |= (uint64_t) out->fingerprint[i] << (8 * i);
+    describe(rows, out);
     return RENZA_OK;
 }
 
 int strata_prompt_append_vision(const renza_engine* e, renza_tokens* prompt, renza_vision_span* span,
                                renza_vision_embedding* embedding, char* err, size_t errlen) {
-    if (!backend(e)->engine->has_vision()) {
-        set_err(err, errlen, "this engine was opened without vision");
-        return RENZA_ERROR;
-    }
-    if (embedding->rows == nullptr || embedding->token_count == 0 ||
-        (uint64_t) embedding->grid_width * embedding->grid_height != embedding->token_count) {
+    if (embedding->rows == nullptr) {
         set_err(err, errlen, "the embedding's rows are not token_count = grid_width x grid_height");
         return RENZA_ERROR;
     }
-    renza_tokens_push(prompt, kVisionStart);
-    span->token_start = (uint32_t) prompt->len;
-    for (uint32_t i = 0; i < embedding->token_count; ++i) renza_tokens_push(prompt, (int) program::kImagePad);
-    renza_tokens_push(prompt, kVisionEnd);
-    span->embedding = *embedding;
-    std::memset(embedding, 0, sizeof(*embedding));
-    return RENZA_OK;
+    const int rc = place_vision(e, prompt, span, *embedding, err, errlen);
+    if (rc == RENZA_OK) std::memset(embedding, 0, sizeof(*embedding));
+    return rc;
+}
+
+int strata_prompt_plan_vision(const renza_engine* e, renza_tokens* prompt, renza_vision_span* span,
+                              const uint8_t* encoded, size_t encoded_len, const renza_vision_embedding* cached,
+                              char* err, size_t errlen) {
+    renza_vision_embedding planned = {};
+    if (cached != nullptr) {
+        planned = *cached;
+        planned.rows = nullptr;
+    } else {
+        if (backend(e)->encoder == nullptr) {
+            set_err(err, errlen, kNoEncoder);
+            return RENZA_ERROR;
+        }
+        renza_vision_rows rows = {};
+        if (!renza_vision_encoder_plan(backend(e)->encoder, encoded, encoded_len, &rows, err, errlen))
+            return RENZA_ERROR;
+        describe(rows, &planned);
+    }
+    return place_vision(e, prompt, span, planned, err, errlen);
 }
 
 int strata_session_create(renza_session** out, renza_engine* e, int ctx_size, char* err, size_t errlen) {
@@ -465,7 +503,9 @@ int strata_session_sync_multimodal(renza_session* s, const renza_tokens* prompt,
         const size_t width = (size_t) b->engine->engine->embd_dim();
         for (size_t i = 0; i < image_count; ++i) {
             const renza_vision_embedding& em = images[i].embedding;
-            b->pending_rows.insert(b->pending_rows.end(), em.rows, em.rows + (size_t) em.token_count * width);
+            b->pending_held.push_back(em.rows == nullptr);
+            if (em.rows != nullptr)
+                b->pending_rows.insert(b->pending_rows.end(), em.rows, em.rows + (size_t) em.token_count * width);
         }
     }
     return result;
@@ -501,16 +541,25 @@ int strata_session_decode(renza_session* s, int token, const renza_sampling* sam
         if (token >= 0) ids.push_back(token);
         std::vector<renza_vision_span> images(s->images, s->images + s->image_count);
         const size_t width = (size_t) b->engine->engine->embd_dim();
+        // an image the sync got without rows goes without them again: with the prompt cache on (which a sync
+        // that skipped rows needs) Strata resumes from its live state, all but the prompt's last token
         size_t offset = 0;
-        for (renza_vision_span& im : images) {
-            im.embedding.rows = b->pending_rows.data() + offset;
-            offset += (size_t) im.embedding.token_count * width;
+        for (size_t i = 0; i < images.size(); ++i) {
+            renza_vision_embedding& em = images[i].embedding;
+            if (i < b->pending_held.size() && !b->pending_held[i]) {
+                em.rows = b->pending_rows.data() + offset;
+                offset += (size_t) em.token_count * width;
+            } else {
+                em.rows = nullptr;
+            }
         }
         const std::vector<program::ImageSpan> spans = strata_spans(images.data(), images.size());
         std::vector<float> rows = std::move(b->pending_rows);
+        std::vector<bool> held = std::move(b->pending_held);
         const int status = b->session->sync(ids.data(), (int64_t) ids.size(), spans.data(), spans.size(), {}, {});
         if (status == program::kRefused) {
             b->pending_rows = std::move(rows);
+            b->pending_held = std::move(held);
             set_err(err, errlen, b->session->error());
             return RENZA_ERROR;
         }
@@ -518,6 +567,7 @@ int strata_session_decode(renza_session* s, int token, const renza_sampling* sam
                                        err, errlen);
         if (result != RENZA_OK) return result == RENZA_INTERRUPTED ? RENZA_ERROR : result;
         b->pending_rows = std::move(rows);
+        b->pending_held = std::move(held);
         fed = program::kNoToken;
     }
     const int n = b->session->decode(fed, strata_sampling(*sampling), budget, out, cap);

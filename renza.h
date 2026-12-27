@@ -252,6 +252,25 @@ int renza_engine_vision_encode_memory(renza_engine *e, const uint8_t *encoded,
 int renza_prompt_append_vision(const renza_engine *e, renza_tokens *prompt,
                                renza_vision_span *span, renza_vision_embedding *embedding,
                                char *err, size_t errlen);
+/* Places an image in a prompt without running the encoder.  Appends to
+ * prompt exactly the tokens renza_prompt_append_vision appends for the
+ * image's embedding and fills *span: token_start, and an embedding with
+ * rows == NULL whose token_count, grid_width, grid_height, fingerprint and
+ * key equal those renza_engine_vision_encode_memory returns for the same
+ * bytes.  With cached == NULL the file is decoded and its rows are counted
+ * from its dimensions; otherwise cached is an embedding of these same bytes
+ * from an earlier renza_engine_vision_encode_memory (rows are not read) and
+ * supplies those fields, and encoded is not read.
+ * Reads only what is fixed when the engine opens: unlike every other call on
+ * an engine, it may run while another thread is inside a call on the engine
+ * or its session, and it never returns RENZA_ENGINE_DEAD.
+ * Precondition: has_vision.  Errors: RENZA_ERROR (undecodable image, an
+ * image the encoder would refuse for its dimensions).  On error prompt and
+ * *span are unchanged. */
+int renza_prompt_plan_vision(const renza_engine *e, renza_tokens *prompt,
+                             renza_vision_span *span, const uint8_t *encoded,
+                             size_t encoded_len, const renza_vision_embedding *cached,
+                             char *err, size_t errlen);
 /* Frees rows and zeroes the embedding.  NULL is a no-op. */
 void renza_vision_embedding_free(renza_vision_embedding *embedding);
 
@@ -319,7 +338,13 @@ int renza_session_sync(renza_session *s, const renza_tokens *prompt,
 /* sync for a prompt with images.  images (ascending token_start, inside
  * prompt) supply the rows of their positions; their rows need only live for
  * the call.  The session keeps each span's identity (no rows) for the vision
- * queries below. */
+ * queries below.
+ * A span may come with rows == NULL (its other fields as from
+ * renza_prompt_plan_vision) when it lies wholly inside the state the sync
+ * resumes from: the engine holds those positions and does not read them
+ * again.  Precondition: every span the sync reads a position of has rows;
+ * with the engine's own reuse switched off (--prompt-cache 0 for Strata,
+ * --prefix-cache 0 or --max-ckpts 0 for Mistral 5) that is every span. */
 int renza_session_sync_multimodal(renza_session *s, const renza_tokens *prompt,
                                   const renza_vision_span *images, size_t image_count,
                                   char *err, size_t errlen);

@@ -22,7 +22,7 @@ struct Fake {
     std::vector<uint8_t> image;
     renza_ncx::Handle* handle = nullptr;
     bool encoder = false, loan = false, decline = false;
-    int borrows = 0, releases = 0;
+    int borrows = 0, releases = 0, plans = 0;
     renza_ncx::Pictures pictures;
     std::vector<int> positions;
     std::vector<float> rows;
@@ -197,6 +197,30 @@ void renza_mistral5_vision_close(renza_mistral5_vision* enc) {
     delete enc;
 }
 
+// The fake image {w, h, color}: what both entries report, rows aside.
+static void describe(const uint8_t* src, renza_vision_rows* out) {
+    out->grid_width = src[0];
+    out->grid_height = src[1];
+    out->token_count = (src[0] + 1) * src[1];
+    out->embd_dim = fake.layout.dim;
+    out->fingerprint[0] = 1;
+    out->fingerprint[7] = 2;
+    out->fingerprint[31] = src[2];
+}
+
+extern "C" bool renza_mistral5_vision_plan(const renza_mistral5_vision*, const uint8_t* src, size_t len,
+                                           renza_vision_rows* out, char* err, size_t cap) {
+    CHECK(fake.encoder && !fake.loan);
+    ++fake.plans;
+    *out = {};
+    if (len != 3) {
+        std::snprintf(err, cap, "undecodable");
+        return false;
+    }
+    describe(src, out);
+    return true;
+}
+
 bool renza_mistral5_vision_encode(const renza_mistral5_vision*, const uint8_t* src, size_t len,
                                  const renza_vision_lender* lender, renza_vision_rows* out, char* err, size_t cap) {
     CHECK(fake.encoder && len == 3 && lender);
@@ -211,13 +235,7 @@ bool renza_mistral5_vision_encode(const renza_mistral5_vision*, const uint8_t* s
         std::snprintf(err, cap, "projection failed");
         return false;
     }
-    out->grid_width = src[0];
-    out->grid_height = src[1];
-    out->token_count = (src[0] + 1) * src[1];
-    out->embd_dim = fake.layout.dim;
-    out->fingerprint[0] = 1;
-    out->fingerprint[7] = 2;
-    out->fingerprint[31] = src[2];
+    describe(src, out);
     const size_t n = out->token_count * out->embd_dim;
     out->rows = static_cast<float*>(std::malloc(n * sizeof(float)));
     for (size_t i = 0; i < n; ++i) out->rows[i] = (float)(src[2] * 100000 + i);
@@ -769,6 +787,114 @@ void test_vision() {
     renza_tokens_free(&prompt);
 }
 
+void test_planned() {
+    Session t(64);
+    const auto encode = [&](uint8_t w, uint8_t h, uint8_t color) {
+        const uint8_t input[] = {w, h, color};
+        renza_vision_embedding em{};
+        CHECK(ncx_engine_vision_encode_memory(t.e, input, sizeof input, &em, err, sizeof err) == RENZA_OK);
+        return em;
+    };
+    const auto plan = [&](renza_tokens& prompt, renza_vision_span& span, const uint8_t* bytes, size_t len,
+                          const renza_vision_embedding* cached = nullptr) {
+        const int borrows = fake.borrows;
+        const int rc = ncx_prompt_plan_vision(t.e, &prompt, &span, bytes, len, cached, err, sizeof err);
+        CHECK(fake.borrows == borrows && !fake.loan);
+        return rc;
+    };
+
+    // Plan against encode + append: the same tokens and span fields, no rows.
+    const uint8_t bytes[] = {3, 2, 7};
+    renza_tokens appended{}, planned{}, cached{};
+    for (auto* p : {&appended, &planned, &cached}) renza_tokens_push(p, 3);
+    renza_vision_span with_rows{}, from_file{}, from_cache{};
+    renza_vision_embedding em = encode(3, 2, 7);
+    const renza_vision_embedding copy = em;  // its rows are never read through cached
+    CHECK(plan(cached, from_cache, nullptr, 0, &copy) == RENZA_OK && fake.plans == 0);
+    CHECK(ncx_prompt_append_vision(t.e, &appended, &with_rows, &em, err, sizeof err) == RENZA_OK);
+    CHECK(plan(planned, from_file, bytes, sizeof bytes) == RENZA_OK && fake.plans == 1);
+    for (const auto* p : {&planned, &cached}) CHECK(p->len == appended.len && std::equal(p->v, p->v + p->len, appended.v));
+    for (const auto* span : {&from_file, &from_cache}) {
+        const auto& a = with_rows.embedding;
+        const auto& b = span->embedding;
+        CHECK(!b.rows && a.rows && span->token_start == with_rows.token_start && b.token_count == a.token_count);
+        CHECK(b.grid_width == a.grid_width && b.grid_height == a.grid_height && b.key == a.key);
+        CHECK(!std::memcmp(b.fingerprint, a.fingerprint, sizeof a.fingerprint));
+    }
+    // On error prompt and span are unchanged.
+    renza_vision_span untouched{};
+    untouched.token_start = 99;
+    CHECK(plan(planned, untouched, bytes, 2) == RENZA_ERROR && std::strstr(err, "undecodable"));
+    renza_vision_embedding flat = copy;
+    flat.grid_height = 0;
+    CHECK(plan(planned, untouched, nullptr, 0, &flat) == RENZA_ERROR && fake.plans == 2);
+    CHECK(planned.len == appended.len && untouched.token_start == 99 && !untouched.embedding.token_count);
+    renza_vision_embedding_free(&with_rows.embedding);
+    for (auto* p : {&appended, &planned, &cached}) renza_tokens_free(p);
+
+    // A continuation: the held picture comes without rows, the new one with.
+    renza_tokens prompt{};
+    renza_vision_span first[1]{};
+    renza_tokens_push(&prompt, 3);
+    em = encode(2, 2, 1);
+    CHECK(ncx_prompt_append_vision(t.e, &prompt, &first[0], &em, err, sizeof err) == RENZA_OK);
+    while (prompt.len < 16) renza_tokens_push(&prompt, 3);
+    CHECK(ncx_session_sync_multimodal(t.s, &prompt, first, 1, err, sizeof err) == RENZA_OK);
+    fake.scores = {{9, 1}};
+    fake.draft = {9, 9};
+    CHECK(t.decode(RENZA_TOKEN_NONE) == 1 && t.decode(t.out[0]) == 3);
+    const renza_tokens* book = renza_session_tokens(t.s);
+    const int held = book->len;
+    renza_tokens next{};
+    renza_vision_span images[2]{};
+    renza_tokens_push(&next, 3);
+    const uint8_t picture[] = {2, 2, 1};
+    CHECK(plan(next, images[0], picture, sizeof picture) == RENZA_OK);
+    for (int i = next.len; i < held; ++i) renza_tokens_push(&next, book->v[i]);
+    CHECK(std::equal(book->v, book->v + held, next.v));
+    renza_tokens_push(&next, t.out[2]);
+    renza_tokens_push(&next, 4);
+    em = encode(1, 3, 2);
+    CHECK(ncx_prompt_append_vision(t.e, &next, &images[1], &em, err, sizeof err) == RENZA_OK);
+    renza_tokens_push(&next, 4);
+    CHECK(ncx_session_sync_multimodal(t.s, &next, images, 2, err, sizeof err) == RENZA_OK);
+    CHECK(renza_session_reused(t.s) == held && renza_session_vision_state_matches(t.s, images, 2));
+    const int start = images[1].token_start, d = fake.layout.dim;
+    CHECK((fake.positions == std::vector<int>{start, start + 2, start + 4}));
+    CHECK(fake.rows.size() == 3u * d && fake.rows[0] == 200000 && fake.rows[d] == 200000 + 2 * d);
+    CHECK(fake.rows[2 * d] == 200000 + 4 * d);
+    CHECK(renza_session_pos(t.s) == next.len && std::equal(fake.live.begin(), fake.live.end(), next.v, next.v + next.len));
+
+    // Both held, from the server's cached embeddings: no lines at all.
+    CHECK(t.decode(RENZA_TOKEN_NONE) == 1);
+    renza_tokens again{};
+    renza_vision_span both[2]{};
+    const renza_vision_embedding cached_first = images[0].embedding, cached_second = images[1].embedding;
+    renza_tokens_push(&again, 3);
+    CHECK(plan(again, both[0], nullptr, 0, &cached_first) == RENZA_OK);
+    for (int i = again.len; i < (int)images[1].token_start; ++i) renza_tokens_push(&again, next.v[i]);
+    CHECK(plan(again, both[1], nullptr, 0, &cached_second) == RENZA_OK && fake.plans == 3);
+    for (int i = again.len; i < next.len; ++i) renza_tokens_push(&again, next.v[i]);
+    renza_tokens_push(&again, t.out[0]);
+    renza_tokens_push(&again, 5);
+    CHECK(ncx_session_sync_multimodal(t.s, &again, both, 2, err, sizeof err) == RENZA_OK);
+    CHECK(renza_session_reused(t.s) == next.len && fake.positions.empty() && fake.rows.empty());
+
+    // Fixed at open: planning still works on a dead engine.
+    CHECK(t.sync({3, 4}) == RENZA_OK);
+    fake.result = renza_ncx::Transfer::dead;
+    ncx_snapshot* snap = nullptr;
+    CHECK(ncx_session_capture(t.s, &snap, err, sizeof err) == RENZA_ENGINE_DEAD && !snap);
+    renza_vision_embedding gone{};
+    CHECK(ncx_engine_vision_encode_memory(t.e, picture, sizeof picture, &gone, err, sizeof err) == RENZA_ENGINE_DEAD);
+    renza_tokens late{};
+    renza_vision_span span{};
+    CHECK(plan(late, span, picture, sizeof picture) == RENZA_OK && late.len == 6 && !span.embedding.rows);
+    for (auto& image : images) renza_vision_embedding_free(&image.embedding);
+    renza_vision_embedding_free(&first[0].embedding);
+    for (auto* p : {&prompt, &next, &again, &late}) renza_tokens_free(p);
+}
+
 void test_off() {
     Session t(8, {"--spec", "0", "--prefix-cache", "0"});
     CHECK(ncx_engine_spec(t.e) == 1 && t.sync({3}) == RENZA_OK);
@@ -799,6 +925,7 @@ int main() {
     test_files();
     test_interrupted_snapshot();
     test_vision();
+    test_planned();
     CHECK(unlink(gguf) == 0);
     std::puts("renza-ncx-adapter-tests: ok");
 }

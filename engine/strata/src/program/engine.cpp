@@ -5476,7 +5476,10 @@ int EngineState::sync_request(const int32_t* tokens, int64_t n, const ImageSpan*
         } else {
             for (size_t k = 0; k < image_count && ve.empty(); ++k) {
                 const ImageSpan& im = images[k];
-                if (im.rows == nullptr || im.token_count < 1 || im.grid_width < 1 || im.grid_height < 1 ||
+                // renza: rows may be null for a picture the caller expects this state to hold (renza.h,
+                // renza_session_sync_multimodal); its grid still places it.  Nothing checks that the request
+                // resumes past it: a position of it that were read would be read as an <|image_pad|> token
+                if (im.token_count < 1 || im.grid_width < 1 || im.grid_height < 1 ||
                     im.grid_width * im.grid_height != im.token_count)
                     ve = "image " + std::to_string(k + 1) + ": its rows are not token_count = grid_width x grid_height";
                 row_floats += im.token_count * g.n_embd;
@@ -5504,7 +5507,7 @@ int EngineState::sync_request(const int32_t* tokens, int64_t n, const ImageSpan*
                 for (int64_t j = 0; j < im.token_count && ve.empty(); ++j) {
                     const int64_t y = j / im.grid_width, x = j % im.grid_width;
                     put(i + j, p, p + y, p + x);
-                    row_ptr[(size_t) (i + j)] = im.rows + (size_t) j * (size_t) g.n_embd;
+                    if (im.rows != nullptr) row_ptr[(size_t) (i + j)] = im.rows + (size_t) j * (size_t) g.n_embd;
                 }
                 i += im.token_count;
                 p += std::max(im.grid_width, im.grid_height);

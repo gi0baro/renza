@@ -284,6 +284,16 @@ int ds4_engine_vision_encode_memory(ds4_engine *e,
                                     char *error,
                                     size_t error_cap);
 void ds4_vision_embedding_free(ds4_vision_embedding *embedding);
+/* renza: ds4's ds4_prompt_plan_deepseek41_image for every family, on
+ * renza_prompt_plan_vision.  Places an image as ds4_prompt_append_vision
+ * would, without the encoder: the span's embedding has data == NULL.  A
+ * cached embedding of the same bytes supplies its geometry and fingerprint
+ * instead of decoding them again.  1 on success, 0 on error. */
+int ds4_prompt_plan_vision(ds4_engine *e, ds4_tokens *tokens,
+                           ds4_vision_span *span,
+                           const uint8_t *encoded, size_t len,
+                           const ds4_vision_embedding *cached,
+                           char *err, size_t errlen);
 int ds4_prompt_append_vision(ds4_engine *e,
                              ds4_tokens *tokens,
                              ds4_vision_span *span,

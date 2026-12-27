@@ -385,18 +385,19 @@ static void m5_vis_cpu(const renza_mistral5_vision *vm, const m5_weights *vw,
     free(sc); free(fu); free(fg); free(tmp); free(O); free(Vbuf); free(Kbuf); free(Q); free(xn);
 }
 
-static int mistral5_vision_encode_image(const renza_mistral5_vision *vm, const renza_image *image,
-                                        const renza_vision_lender *lender, renza_vision_rows *out,
-                                        char *err, size_t err_cap) {
-    if (!vm || !image || !image->rgb || !image->width || !image->height) {
-        if (err && err_cap) snprintf(err, err_cap, "invalid Mistral 5 vision input");
-        return 0;
-    }
+/* renza: the resize target, the merged grid and the token count follow from
+ * the picture's dimensions alone. The encoder and renza_mistral5_vision_plan
+ * share them, as ds4's deepseek_image_grid (93f3f52) does for DeepSeek. */
+typedef struct {
+    uint32_t th, tw, Hp, Wp, Hm, Wm, tokens;
+} m5_grid;
+
+static m5_grid mistral5_image_grid(const renza_mistral5_vision *vm, uint32_t width, uint32_t height) {
     const m5_weights *vw = &vm->w;
     const uint32_t P = vw->patch_size;
     const uint32_t S = vw->spatial_merge_size;
     const uint32_t unit = P * S;
-    uint32_t th = image->height, tw = image->width;
+    uint32_t th = height, tw = width;
     const uint32_t max_side = vw->max_image_size;
     if (th > max_side || tw > max_side) {
         const double sc = (double)max_side / (double)(th > tw ? th : tw);
@@ -410,9 +411,38 @@ static int mistral5_vision_encode_image(const renza_mistral5_vision *vm, const r
     if (th > max_side) th = (max_side / unit) * unit;
     if (tw > max_side) tw = (max_side / unit) * unit;
 
-    const uint32_t Hp = th / P, Wp = tw / P;
+    m5_grid g = {.th = th, .tw = tw, .Hp = th / P, .Wp = tw / P};
+    g.Hm = g.Hp / S;
+    g.Wm = g.Wp / S;
+    g.tokens = vm->markers ? g.Hm * g.Wm + g.Hm : g.Hm * g.Wm;
+    return g;
+}
+
+/* What the encoder returns for the image, except the rows. */
+static void mistral5_vision_describe(const renza_mistral5_vision *vm, const renza_image *image,
+                                     const m5_grid *g, renza_vision_rows *out) {
+    out->token_count = g->tokens;
+    out->embd_dim = vm->w.proj_dim;
+    out->grid_width = g->Wm;
+    out->grid_height = g->Hm;
+    memcpy(out->fingerprint, image->fingerprint, sizeof(out->fingerprint));
+}
+
+static int mistral5_vision_encode_image(const renza_mistral5_vision *vm, const renza_image *image,
+                                        const renza_vision_lender *lender, renza_vision_rows *out,
+                                        char *err, size_t err_cap) {
+    if (!vm || !image || !image->rgb || !image->width || !image->height) {
+        if (err && err_cap) snprintf(err, err_cap, "invalid Mistral 5 vision input");
+        return 0;
+    }
+    const m5_weights *vw = &vm->w;
+    const uint32_t P = vw->patch_size;
+    const uint32_t S = vw->spatial_merge_size;
+    const m5_grid g = mistral5_image_grid(vm, image->width, image->height);
+    const uint32_t th = g.th, tw = g.tw;
+    const uint32_t Hp = g.Hp, Wp = g.Wp;
     const uint32_t Np = Hp * Wp;
-    const uint32_t Hm = Hp / S, Wm = Wp / S;
+    const uint32_t Hm = g.Hm, Wm = g.Wm;
     const uint32_t Nm = Hm * Wm;
     const uint32_t D = vw->dim, HD = vw->head_dim, E = vw->proj_dim;
 
@@ -552,7 +582,7 @@ static int mistral5_vision_encode_image(const renza_mistral5_vision *vm, const r
             row[d] = m5_vis_gelu(v, vw->gelu_tanh);
         }
     }
-    const uint32_t total = vm->markers ? Nm + Hm : Nm;
+    const uint32_t total = g.tokens;
     float *p2 = xmalloc((size_t)total * E * sizeof(float));
     m5_vis_mm_mt(vm, vw->proj2_w, p0, p2, Nm);
     free(p0);
@@ -584,11 +614,7 @@ static int mistral5_vision_encode_image(const renza_mistral5_vision *vm, const r
         }
     }
     out->rows = p2;
-    out->token_count = total;
-    out->embd_dim = E;
-    out->grid_width = Wm;
-    out->grid_height = Hm;
-    memcpy(out->fingerprint, image->fingerprint, sizeof(out->fingerprint));
+    mistral5_vision_describe(vm, image, &g, out);
     return 1;
 }
 
@@ -601,4 +627,15 @@ bool renza_mistral5_vision_encode(const renza_mistral5_vision *enc, const uint8_
     bool ok = mistral5_vision_encode_image(enc, &image, lender, out, err, errlen);
     renza_image_free(&image);
     return ok;
+}
+
+bool renza_mistral5_vision_plan(const renza_mistral5_vision *enc, const uint8_t *encoded,
+                                size_t encoded_len, renza_vision_rows *out, char *err, size_t errlen) {
+    memset(out, 0, sizeof(*out));
+    renza_image image;
+    if (!renza_image_decode_memory(&image, encoded, encoded_len, err, errlen)) return false;
+    const m5_grid g = mistral5_image_grid(enc, image.width, image.height);
+    mistral5_vision_describe(enc, &image, &g, out);
+    renza_image_free(&image);
+    return true;
 }

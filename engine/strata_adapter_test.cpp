@@ -115,6 +115,27 @@ renza_vision_encoder* renza_vision_encoder_open(const char* path, uint32_t max_t
 
 uint32_t renza_vision_encoder_embd_dim(const renza_vision_encoder*) { return vision_width; }
 
+// What the fake encoder makes of encoded_image, rows aside.
+void fake_geometry(renza_vision_rows* out) {
+    out->token_count = 2;
+    out->embd_dim = vision_width;
+    out->grid_width = 2;
+    out->grid_height = 1;
+    for (size_t i = 0; i < sizeof(out->fingerprint); ++i) out->fingerprint[i] = (uint8_t) (0x80 + i);
+}
+
+bool renza_vision_encoder_plan(const renza_vision_encoder*, const uint8_t* encoded, size_t len, renza_vision_rows* out,
+                               char* err, size_t errlen) {
+    calls.emplace_back("vision plan");
+    *out = {};
+    if (len != sizeof(encoded_image) || std::memcmp(encoded, encoded_image, len) != 0) {
+        renza_set_err(err, errlen, "fake undecodable image");
+        return false;
+    }
+    fake_geometry(out);
+    return true;
+}
+
 bool renza_vision_encoder_encode(renza_vision_encoder*, const uint8_t* encoded, size_t len,
                                   const renza_vision_lender* lender, renza_vision_rows* out, char* err, size_t errlen) {
     calls.emplace_back("vision encode");
@@ -132,13 +153,9 @@ bool renza_vision_encoder_encode(renza_vision_encoder*, const uint8_t* encoded, 
         renza_set_err(err, errlen, "fake encode failure");
         return false;
     }
-    out->token_count = 2;
-    out->embd_dim = vision_width;
-    out->grid_width = 2;
-    out->grid_height = 1;
+    fake_geometry(out);
     out->rows = static_cast<float*>(std::malloc(out->token_count * vision_width * sizeof(float)));
     for (size_t i = 0; i < out->token_count * vision_width; ++i) out->rows[i] = (float) i + 0.5f;
-    for (size_t i = 0; i < sizeof(out->fingerprint); ++i) out->fingerprint[i] = (uint8_t) (0x80 + i);
     encoded_rows = out->rows;
     lender->release(lender->context, device, sizeof vision_buffer);
     return true;
@@ -240,7 +257,8 @@ int Session::sync(const int32_t* ids, int64_t n, const ImageSpan* images, size_t
     std::vector<float> rows;
     for (size_t i = 0; i < image_count; ++i) {
         st.sync_images.push_back(images[i]);
-        rows.insert(rows.end(), images[i].rows, images[i].rows + images[i].token_count * engine_->embd_dim());
+        if (images[i].rows != nullptr)
+            rows.insert(rows.end(), images[i].rows, images[i].rows + images[i].token_count * engine_->embd_dim());
     }
     st.sync_rows.push_back(rows);
     st.request_open = true;
@@ -552,6 +570,81 @@ void test_vision_encode() {
     CHECK(empty_embedding(em) && std::strstr(err, "no vision encoder linked") != nullptr && calls.empty());
     close_engine(o);
     CHECK((calls == std::vector<std::string>{"engine close", "text close"}));
+}
+
+bool same_span(const renza_vision_span& a, const renza_vision_span& b) {
+    const renza_vision_embedding &x = a.embedding, &y = b.embedding;
+    return a.token_start == b.token_start && x.token_count == y.token_count && x.grid_width == y.grid_width &&
+           x.grid_height == y.grid_height && x.key == y.key &&
+           std::memcmp(x.fingerprint, y.fingerprint, sizeof x.fingerprint) == 0;
+}
+
+// Placing an image without the encoder: the tokens and span of an append, no rows; a sync that skips them.
+void test_vision_plan() {
+    renza_engine_options opt;
+    renza_engine_options_init(&opt);
+    opt.pack_dir = "/pack";
+    opt.native_gguf = gguf;
+    opt.mmproj = "/mmproj.gguf";
+    renza_engine* e = nullptr;
+    char err[256];
+    engine_width = (int) vision_width;
+    CHECK(strata_engine_open(&e, &opt, err, sizeof err) == RENZA_OK);
+    renza_vision_embedding em = {};
+    CHECK(strata_engine_vision_encode_memory(e, encoded_image, sizeof(encoded_image), &em, err, sizeof err) == RENZA_OK);
+    const renza_vision_embedding encoded = em;
+    renza_tokens appended = tokens_of({1}), planned = tokens_of({1}), from_cache = tokens_of({1});
+    renza_vision_span by_append = {}, by_plan = {}, by_cache = {};
+    CHECK(strata_prompt_append_vision(e, &appended, &by_append, &em, err, sizeof err) == RENZA_OK);
+    calls.clear();
+    CHECK(strata_prompt_plan_vision(e, &planned, &by_plan, encoded_image, sizeof(encoded_image), nullptr, err,
+                                    sizeof err) == RENZA_OK);
+    CHECK((calls == std::vector<std::string>{"vision plan"}));
+    calls.clear();
+    CHECK(strata_prompt_plan_vision(e, &from_cache, &by_cache, nullptr, 0, &encoded, err, sizeof err) == RENZA_OK);
+    CHECK(calls.empty());
+    const std::vector<int> want(appended.v, appended.v + appended.len);
+    CHECK(std::vector<int>(planned.v, planned.v + planned.len) == want);
+    CHECK(std::vector<int>(from_cache.v, from_cache.v + from_cache.len) == want);
+    CHECK(same_span(by_plan, by_append) && same_span(by_cache, by_append));
+    CHECK(by_plan.embedding.rows == nullptr && by_cache.embedding.rows == nullptr);
+
+    const uint8_t garbage[] = {9};
+    renza_vision_span untouched = by_plan;
+    CHECK(strata_prompt_plan_vision(e, &planned, &untouched, garbage, sizeof garbage, nullptr, err, sizeof err) ==
+          RENZA_ERROR);
+    CHECK(std::strcmp(err, "fake undecodable image") == 0 && planned.len == (int) want.size());
+    CHECK(std::memcmp(&untouched, &by_plan, sizeof untouched) == 0);
+
+    // a prompt with the held image (no rows) and a new one after it: the rows of the new one only, also when a
+    // fed token re-syncs from the adapter's copy
+    renza_vision_span fresh = {};
+    CHECK(strata_engine_vision_encode_memory(e, encoded_image, sizeof(encoded_image), &em, err, sizeof err) == RENZA_OK);
+    const std::vector<float> fresh_rows(em.rows, em.rows + em.token_count * vision_width);
+    renza_tokens_push(&planned, 2);
+    CHECK(strata_prompt_append_vision(e, &planned, &fresh, &em, err, sizeof err) == RENZA_OK);
+    renza_tokens_push(&planned, 3);
+    const renza_vision_span spans[2] = {by_plan, fresh};
+    renza_session* s = nullptr;
+    CHECK(strata_session_create(&s, e, 32, err, sizeof err) == RENZA_OK);
+    CHECK(strata_session_sync_multimodal(s, &planned, spans, 2, err, sizeof err) == RENZA_OK);
+    CHECK(fake->sync_images.size() == 2 && fake->sync_images[0].rows == nullptr &&
+          fake->sync_images[0].key == by_append.embedding.key && fake->sync_images[1].rows == fresh.embedding.rows);
+    CHECK(fake->sync_rows.back() == fresh_rows);
+    CHECK(renza_session_vision_prefix_matches(s, spans, 2));
+    renza_vision_embedding_free(&fresh.embedding);
+    renza_sampling sampling = {};
+    int out[4];
+    CHECK(strata_session_decode(s, 4, &sampling, 8, out, 4, err, sizeof err) == 3);
+    CHECK(fake->sync_images.size() == 2 && fake->sync_images[0].rows == nullptr &&
+          fake->sync_images[1].rows != nullptr && fake->sync_rows.back() == fresh_rows);
+    strata_session_free(s);
+    renza_vision_embedding_free(&by_append.embedding);
+    renza_tokens_free(&appended);
+    renza_tokens_free(&planned);
+    renza_tokens_free(&from_cache);
+    strata_engine_close(e);
+    engine_width = kEmbd;
 }
 
 struct Progress {
@@ -1016,6 +1109,7 @@ int main(int argc, char** argv) {
     renza_engine_text_close(text);
     test_vision_open_failures();
     test_vision_encode();
+    test_vision_plan();
     test_argv();
     test_sync_decode();
     test_sync_results();

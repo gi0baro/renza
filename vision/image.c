@@ -437,22 +437,21 @@ static void renza_resize_rgb_bicubic(
     }
 }
 
-int renza_image_preprocess_qwen4(
+int renza_image_size_qwen4(
         renza_image_patches *out,
-        const renza_image *image,
+        uint32_t width,
+        uint32_t height,
         uint32_t min_image_tokens,
         uint32_t max_image_tokens,
         char *error,
         size_t error_cap) {
     const uint32_t patch = 16, factor = 32;
-    if (!out) return 0;
     memset(out, 0, sizeof(*out));
-    if (!image || !image->rgb || image->width == 0 || image->height == 0 ||
-        min_image_tokens == 0 || max_image_tokens < min_image_tokens) {
+    if (width == 0 || height == 0 || min_image_tokens == 0 || max_image_tokens < min_image_tokens) {
         renza_image_error(error, error_cap, "invalid Qwen3.8 image preprocessing parameters");
         return 0;
     }
-    const double h = image->height, w = image->width;
+    const double h = height, w = width;
     if (fmax(h, w) / fmin(h, w) > 200.0) {
         renza_image_error(error, error_cap, "image aspect ratio must be below 200");
         return 0;
@@ -477,6 +476,37 @@ int renza_image_preprocess_qwen4(
         renza_image_error(error, error_cap, "resized image is too large");
         return 0;
     }
+    const uint32_t grid_height = target_height / patch, grid_width = target_width / patch;
+    out->content_width = target_width;
+    out->content_height = target_height;
+    out->padded_width = target_width;
+    out->padded_height = target_height;
+    out->grid_width = grid_width;
+    out->grid_height = grid_height;
+    out->patch_count = grid_height * grid_width;
+    out->image_token_count = out->patch_count / 4;
+    return 1;
+}
+
+int renza_image_preprocess_qwen4(
+        renza_image_patches *out,
+        const renza_image *image,
+        uint32_t min_image_tokens,
+        uint32_t max_image_tokens,
+        char *error,
+        size_t error_cap) {
+    const uint32_t patch = 16;
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!image || !image->rgb) {
+        renza_image_error(error, error_cap, "invalid Qwen3.8 image preprocessing parameters");
+        return 0;
+    }
+    renza_image_patches size;
+    if (!renza_image_size_qwen4(&size, image->width, image->height, min_image_tokens, max_image_tokens,
+                                error, error_cap))
+        return 0;
+    const uint32_t target_height = size.content_height, target_width = size.content_width;
     float *canvas = malloc((size_t)target_height * target_width * 3 * sizeof(float));
     if (!canvas) {
         renza_image_error(error, error_cap, "unable to allocate resized image");
@@ -491,9 +521,8 @@ int renza_image_preprocess_qwen4(
     for (size_t i = 0; i < (size_t)target_height * target_width * 3; i++) {
         canvas[i] = (canvas[i] / 255.0f - 0.5f) / 0.5f;
     }
-    const uint32_t grid_height = target_height / patch, grid_width = target_width / patch;
-    const uint32_t patch_count = grid_height * grid_width;
-    const size_t patch_values = (size_t)patch_count * 3 * patch * patch;
+    const uint32_t grid_height = size.grid_height, grid_width = size.grid_width;
+    const size_t patch_values = (size_t)size.patch_count * 3 * patch * patch;
     float *patches = malloc(patch_values * sizeof(float));
     if (!patches) {
         free(canvas);
@@ -519,14 +548,7 @@ int renza_image_preprocess_qwen4(
         }
     }
     free(canvas);
-    out->content_width = target_width;
-    out->content_height = target_height;
-    out->padded_width = target_width;
-    out->padded_height = target_height;
-    out->grid_width = grid_width;
-    out->grid_height = grid_height;
-    out->patch_count = patch_count;
-    out->image_token_count = patch_count / 4;
+    *out = size;
     out->patches = patches;
     return 1;
 }
@@ -612,19 +634,13 @@ static int renza_deepseek4_safe_resize(
     return 1;
 }
 
-static int renza_image_preprocess_deepseek(
-        renza_deepseek41_image *out,
-        const renza_image *image,
-        char *error,
-        size_t error_cap) {
-    if (!out) return 0;
-    memset(out, 0, sizeof(*out));
-    if (!image || !image->rgb || image->width == 0 || image->height == 0) {
-        renza_image_error(error, error_cap,
-                        "invalid DeepSeek V4.1 image preprocessing input");
-        return 0;
-    }
-
+/* Use exactly the same resize when counting V4.1 placeholders before
+ * inference as when building the actual patch tensor. */
+static int renza_deepseek_image_grid(const renza_image *image,
+                                     uint32_t *width, uint32_t *height,
+                                     uint32_t *cols, uint32_t *rows,
+                                     uint32_t *tokens,
+                                     char *error, size_t error_cap) {
     uint32_t planned_width = image->width;
     uint32_t planned_height = image->height;
     const uint64_t planned_pixels =
@@ -655,6 +671,41 @@ static int renza_image_preprocess_deepseek(
                         "resized image exceeds the decoded image limits");
         return 0;
     }
+
+    *width = best_width;
+    *height = best_height;
+    *cols = llm_width;
+    *rows = llm_height;
+    /* renza: the span length too, so that the plan and the canvas share it. */
+    *tokens = llm_height * (llm_width + 1u) + 2u;
+    return 1;
+}
+
+int renza_deepseek41_image_grid(const renza_image *image, uint32_t *cols,
+                                uint32_t *rows, uint32_t *tokens,
+                                char *error, size_t error_cap) {
+    uint32_t w, h;
+    return image && image->width && image->height && cols && rows && tokens &&
+        renza_deepseek_image_grid(image, &w, &h, cols, rows, tokens, error, error_cap);
+}
+
+static int renza_image_preprocess_deepseek(
+        renza_deepseek41_image *out,
+        const renza_image *image,
+        char *error,
+        size_t error_cap) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!image || !image->rgb || image->width == 0 || image->height == 0) {
+        renza_image_error(error, error_cap,
+                        "invalid DeepSeek V4.1 image preprocessing input");
+        return 0;
+    }
+
+    uint32_t best_width, best_height, llm_width, llm_height, token_count;
+    if (!renza_deepseek_image_grid(image, &best_width, &best_height,
+                                   &llm_width, &llm_height, &token_count,
+                                   error, error_cap)) return 0;
 
     size_t canvas_values = (size_t)best_width * best_height * 3u;
     float *canvas = malloc(canvas_values * sizeof(*canvas));
@@ -704,7 +755,7 @@ static int renza_image_preprocess_deepseek(
     out->grid_height = grid_height;
     out->llm_grid_width = llm_width;
     out->llm_grid_height = llm_height;
-    out->token_count = llm_height * (llm_width + 1u) + 2u;
+    out->token_count = token_count;
     out->rgb = rgb;
     return 1;
 }

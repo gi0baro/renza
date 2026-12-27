@@ -75,6 +75,32 @@ static void check_aspect_refused(void) {
     renza_image_free(&img);
 }
 
+/* The size without the pixels against what the preprocessing makes of them, refusals included. */
+static void check_size_matches_preprocess(void) {
+    static const uint32_t dims[][2] = {
+        {1, 1}, {8, 8}, {31, 33}, {2, 400}, {401, 2}, {400, 2}, {64, 4000}, {4000, 64}, {320, 224},
+        {1024, 768}, {768, 1024}, {2048, 2048}, {4000, 3000}, {16, 3200}, {33, 1}, {999, 997},
+    };
+    static const uint32_t budgets[][2] = {{MIN_TOKENS, MAX_TOKENS}, {MIN_TOKENS, MIN_TOKENS}, {256, 4096}};
+    for (size_t d = 0; d < sizeof(dims) / sizeof(dims[0]); d++) {
+        for (size_t b = 0; b < sizeof(budgets) / sizeof(budgets[0]); b++) {
+            const uint32_t width = dims[d][0], height = dims[d][1];
+            renza_image img;
+            renza_image_patches p = {0}, s;
+            char ep[256] = {0}, es[256] = {0};
+            CHECK(gray_image(&img, width, height), "allocation");
+            const int okp = renza_image_preprocess_qwen4(&p, &img, budgets[b][0], budgets[b][1], ep, sizeof(ep));
+            const int oks = renza_image_size_qwen4(&s, width, height, budgets[b][0], budgets[b][1], es, sizeof(es));
+            CHECK(okp == oks && (okp ? memcmp(&p, &s, offsetof(renza_image_patches, patches)) == 0 && !s.patches
+                                     : strcmp(ep, es) == 0),
+                  "%ux%u in [%u, %u]: preprocess %d (%s, %u tokens) and size %d (%s, %u tokens) disagree", width,
+                  height, budgets[b][0], budgets[b][1], okp, ep, p.image_token_count, oks, es, s.image_token_count);
+            renza_image_patches_free(&p);
+            renza_image_free(&img);
+        }
+    }
+}
+
 static uint8_t *read_file(const char *path, size_t *len) {
     FILE *fp = fopen(path, "rb");
     if (!fp) return NULL;
@@ -242,6 +268,24 @@ static void compare_deepseek41_shape(const char *name, uint32_t width, uint32_t 
     renza_image_free(&image);
 }
 
+static void check_deepseek41_grid(uint32_t width, uint32_t height) {
+    renza_image image;
+    renza_deepseek41_image canvas;
+    uint32_t cols = 0, rows = 0, tokens = 0;
+    char err[256] = {0};
+    CHECK(gray_image(&image, width, height), "allocation");
+    const int ok = renza_deepseek41_image_grid(&image, &cols, &rows, &tokens, err, sizeof(err)) &&
+                   renza_image_preprocess_deepseek41(&canvas, &image, err, sizeof(err));
+    CHECK(ok, "%ux%u V4.1: %s", width, height, err);
+    if (ok) {
+        CHECK(cols == canvas.llm_grid_width && rows == canvas.llm_grid_height && tokens == canvas.token_count,
+              "%ux%u V4.1: grid %ux%u, %u positions; the canvas %ux%u, %u", width, height, cols, rows, tokens,
+              canvas.llm_grid_width, canvas.llm_grid_height, canvas.token_count);
+        free(canvas.rgb);
+    }
+    renza_image_free(&image);
+}
+
 static void compare_image(const image_api *ds4, const char *arg) {
     char path[4096];
     snprintf(path, sizeof(path), "%s", arg);
@@ -306,6 +350,11 @@ int main(int argc, char **argv) {
         check_tokens(320, 224, 70, 10, 7);
         check_tokens(8, 8, 64, 8, 8);
         check_aspect_refused();
+        check_size_matches_preprocess();
+        check_deepseek41_grid(37, 19);
+        check_deepseek41_grid(640, 480);
+        check_deepseek41_grid(1920, 1440);
+        check_deepseek41_grid(1350, 1920);
         check_jpeg_orientation(argv[1]);
         /* Progressive AC scan with Se=200 (issue #1292). Unpatched Iris indexes
          * jpeg_zigzag[] past 63 and writes outside the coefficient block. */

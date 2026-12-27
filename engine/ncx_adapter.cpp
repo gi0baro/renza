@@ -143,7 +143,7 @@ bool open_vision(NcxEngine& b, const char* path, char* err, size_t errlen) {
 }
 
 bool valid_grid(const NcxEngine& b, const renza_vision_embedding& em) {
-    if (!em.rows || !em.grid_width || !em.grid_height) return false;
+    if (!em.grid_width || !em.grid_height) return false;
     const uint64_t patches = (uint64_t)em.grid_width * em.grid_height;
     return em.token_count == patches ||
            (b.brk >= 0 && b.end >= 0 && em.token_count == patches + em.grid_height);
@@ -153,6 +153,25 @@ int image_token(const NcxEngine& b, const renza_vision_embedding& em, uint32_t i
     const uint32_t stride = em.token_count / em.grid_height;
     if (i % stride < em.grid_width) return b.img;
     return i + 1 == em.token_count ? b.end : b.brk;
+}
+
+renza_vision_embedding embedding(const renza_vision_rows& rows) {
+    renza_vision_embedding em{};
+    em.rows = rows.rows;
+    em.token_count = rows.token_count;
+    em.grid_width = rows.grid_width;
+    em.grid_height = rows.grid_height;
+    static_assert(sizeof em.fingerprint == sizeof rows.fingerprint);
+    std::memcpy(em.fingerprint, rows.fingerprint, sizeof em.fingerprint);
+    for (int i = 0; i < 8; ++i) em.key |= (uint64_t)em.fingerprint[i] << (8 * i);
+    return em;
+}
+
+// Appends the image's tokens and fills *span; em's grid is valid.
+void place(const NcxEngine& b, renza_tokens* prompt, renza_vision_span* span, const renza_vision_embedding& em) {
+    span->token_start = prompt->len;
+    for (uint32_t i = 0; i < em.token_count; ++i) renza_tokens_push(prompt, image_token(b, em, i));
+    span->embedding = em;
 }
 
 bool same_sampling(const renza_sampling& a, const renza_sampling& b) {
@@ -224,13 +243,7 @@ int ncx_engine_vision_encode_memory(renza_engine* e, const uint8_t* encoded, siz
     renza_vision_rows rows{};
     if (!renza_mistral5_vision_encode(b.encoder.get(), encoded, encoded_len, &lender, &rows, err, errlen))
         return RENZA_ERROR;
-    out->rows = rows.rows;
-    out->token_count = rows.token_count;
-    out->grid_width = rows.grid_width;
-    out->grid_height = rows.grid_height;
-    static_assert(sizeof out->fingerprint == sizeof rows.fingerprint);
-    std::memcpy(out->fingerprint, rows.fingerprint, sizeof out->fingerprint);
-    for (int i = 0; i < 8; ++i) out->key |= (uint64_t)out->fingerprint[i] << (8 * i);
+    *out = embedding(rows);
     return RENZA_OK;
 }
 
@@ -239,12 +252,29 @@ int ncx_prompt_append_vision(const renza_engine* e, renza_tokens* prompt, renza_
     auto& b = backend(e);
     if (b.dead) return dead(err, errlen);
     if (!b.encoder) return error(err, errlen, "no vision encoder");
-    if (!valid_grid(b, *embedding)) return error(err, errlen, "invalid Mistral 5 image grid");
-    span->token_start = prompt->len;
-    for (uint32_t i = 0; i < embedding->token_count; ++i)
-        renza_tokens_push(prompt, image_token(b, *embedding, i));
-    span->embedding = *embedding;
+    if (!embedding->rows || !valid_grid(b, *embedding)) return error(err, errlen, "invalid Mistral 5 image grid");
+    place(b, prompt, span, *embedding);
     *embedding = {};
+    return RENZA_OK;
+}
+
+// Reads only the encoder and the marker IDs, both fixed at open: no dead, no lock.
+int ncx_prompt_plan_vision(const renza_engine* e, renza_tokens* prompt, renza_vision_span* span,
+                           const uint8_t* encoded, size_t encoded_len, const renza_vision_embedding* cached,
+                           char* err, size_t errlen) {
+    auto& b = backend(e);
+    if (!b.encoder) return error(err, errlen, "no vision encoder");
+    renza_vision_embedding em{};
+    if (cached) em = *cached;
+    else {
+        renza_vision_rows rows{};
+        if (!renza_mistral5_vision_plan(b.encoder.get(), encoded, encoded_len, &rows, err, errlen))
+            return RENZA_ERROR;
+        em = embedding(rows);
+    }
+    em.rows = nullptr;
+    if (!valid_grid(b, em)) return error(err, errlen, "invalid Mistral 5 image grid");
+    place(b, prompt, span, em);
     return RENZA_OK;
 }
 

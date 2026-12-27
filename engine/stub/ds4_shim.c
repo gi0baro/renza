@@ -479,6 +479,32 @@ int ds4_prompt_append_vision(ds4_engine *e,
     return 1;
 }
 
+int ds4_prompt_plan_vision(ds4_engine *e,
+                           ds4_tokens *tokens,
+                           ds4_vision_span *span,
+                           const uint8_t *encoded,
+                           size_t len,
+                           const ds4_vision_embedding *cached,
+                           char *error,
+                           size_t error_cap) {
+    if (!e || !tokens || !span) {
+        shim_set_err(error, error_cap, "invalid vision prompt input");
+        return 0;
+    }
+    renza_tokens prompt = tokens_to_renza(tokens);
+    const renza_vision_embedding identity = cached ? embedding_to_renza(cached) :
+                                                     (renza_vision_embedding){0};
+    renza_vision_span placed;
+    if (renza_prompt_plan_vision(e->engine, &prompt, &placed, encoded, len,
+                                 cached ? &identity : NULL, error, error_cap) != RENZA_OK)
+        return 0;
+    tokens_from_renza(tokens, prompt);
+    memset(span, 0, sizeof(*span));
+    span->token_start = placed.token_start;
+    span->embedding = embedding_from_renza(&placed.embedding);
+    return 1;
+}
+
 void ds4_vision_embedding_free(ds4_vision_embedding *embedding) {
     if (!embedding) return;
     renza_vision_embedding r = embedding_to_renza(embedding);

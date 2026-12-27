@@ -45,6 +45,11 @@ void renza_image_free(renza_image *image);
 int renza_image_preprocess_qwen4(renza_image_patches *out, const renza_image *image,
                                  uint32_t min_image_tokens, uint32_t max_image_tokens,
                                  char *error, size_t error_cap);
+/* What renza_image_preprocess_qwen4 sets for a width x height image, without
+ * the pixels: every field but patches (NULL), and the same refusals. */
+int renza_image_size_qwen4(renza_image_patches *out, uint32_t width, uint32_t height,
+                           uint32_t min_image_tokens, uint32_t max_image_tokens,
+                           char *error, size_t error_cap);
 void renza_image_patches_free(renza_image_patches *patches);
 
 typedef struct {
@@ -65,6 +70,9 @@ typedef struct {
 /* The padded RGB8 canvas before the tower's normalization. The caller frees rgb. */
 int renza_image_preprocess_deepseek41(renza_deepseek41_image *out, const renza_image *image,
                                       char *error, size_t error_cap);
+/* The LLM grid and span length renza_image_preprocess_deepseek41 gives, without the canvas (rgb is not read). */
+int renza_deepseek41_image_grid(const renza_image *image, uint32_t *cols, uint32_t *rows, uint32_t *tokens,
+                                char *error, size_t error_cap);
 
 #ifdef __cplusplus
 }

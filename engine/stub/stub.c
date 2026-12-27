@@ -104,6 +104,20 @@ int renza_prompt_append_vision(const renza_engine *e, renza_tokens *prompt,
     return RENZA_ERROR;
 }
 
+int renza_prompt_plan_vision(const renza_engine *e, renza_tokens *prompt,
+                             renza_vision_span *span, const uint8_t *encoded,
+                             size_t encoded_len, const renza_vision_embedding *cached,
+                             char *err, size_t errlen) {
+    (void)e;
+    (void)prompt;
+    (void)span;
+    (void)encoded;
+    (void)encoded_len;
+    (void)cached;
+    renza_set_err(err, errlen, STUB_NO_ENCODER);
+    return RENZA_ERROR;
+}
+
 int renza_session_create(renza_session **out, renza_engine *e, int ctx_size,
                          char *err, size_t errlen) {
     (void)e;

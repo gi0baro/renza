@@ -122,6 +122,20 @@ int renza_prompt_append_vision(const renza_engine *e, renza_tokens *prompt, renz
     }
 }
 
+int renza_prompt_plan_vision(const renza_engine *e, renza_tokens *prompt, renza_vision_span *span,
+                             const uint8_t *encoded, size_t encoded_len, const renza_vision_embedding *cached,
+                             char *err, size_t errlen) {
+    switch (e->family) {
+    case RENZA_MODEL_QWEN4:
+        return strata_prompt_plan_vision(e, prompt, span, encoded, encoded_len, cached, err, errlen);
+    case RENZA_MODEL_DEEPSEEK41:
+        return dsv41_prompt_plan_vision(e, prompt, span, encoded, encoded_len, cached, err, errlen);
+    case RENZA_MODEL_MISTRAL5:
+        return ncx_prompt_plan_vision(e, prompt, span, encoded, encoded_len, cached, err, errlen);
+    default: abort();
+    }
+}
+
 int renza_session_create(renza_session **out, renza_engine *e, int ctx_size, char *err, size_t errlen) {
     switch (e->family) {
     case RENZA_MODEL_QWEN4: return strata_session_create(out, e, ctx_size, err, errlen);

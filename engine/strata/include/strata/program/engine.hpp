@@ -38,7 +38,7 @@ struct OpenError {
 // One image of a prompt: its rows go to the prompt positions [start, start + token_count), all <|image_pad|>.
 // The M-RoPE positions come from the merged patch grid (grid_width x grid_height == token_count); `key` is what
 // the conversation cache matches the picture on, with its grid.  The rows (token_count x embd_dim floats,
-// row-major) need only live for the sync call.
+// row-major) need only live for the sync call; null for a picture wholly inside the state the sync resumes from.
 struct ImageSpan {
     int64_t start = 0;
     int64_t token_count = 0;

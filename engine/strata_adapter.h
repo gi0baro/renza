@@ -19,6 +19,9 @@ int strata_engine_vision_encode_memory(renza_engine *e, const uint8_t *encoded, 
                                        renza_vision_embedding *out, char *err, size_t errlen);
 int strata_prompt_append_vision(const renza_engine *e, renza_tokens *prompt, renza_vision_span *span,
                                 renza_vision_embedding *embedding, char *err, size_t errlen);
+int strata_prompt_plan_vision(const renza_engine *e, renza_tokens *prompt, renza_vision_span *span,
+                              const uint8_t *encoded, size_t encoded_len, const renza_vision_embedding *cached,
+                              char *err, size_t errlen);
 int strata_session_create(renza_session **out, renza_engine *e, int ctx_size, char *err, size_t errlen);
 void strata_session_free(renza_session *s);
 int strata_session_sync(renza_session *s, const renza_tokens *prompt, char *err, size_t errlen);

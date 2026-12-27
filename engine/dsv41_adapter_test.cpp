@@ -95,8 +95,13 @@ bool Model::load(const Options& o, std::string&) { fake.options = o; return true
 int Model::vocab() const { return kVocab; }
 int Model::dim() const { return kDim; }
 int Model::image_token() const { return fake.tower && fake.options.vision ? kImageToken : -1; }
-bool Model::encode_image(const uint8_t*, int, int, std::vector<uint16_t>&, std::string&) { std::abort(); }
-void Model::vision_idle() { std::abort(); }
+// The tower's span for a padded canvas: image_start, n_h rows of (n_w merged 3x3 patches of 14, image_newline), image_end.
+bool Model::encode_image(const uint8_t*, int width, int height, std::vector<uint16_t>& span, std::string&) {
+    const int n_w = (width / 14 + 2) / 3, n_h = (height / 14 + 2) / 3;
+    span.assign((size_t) (n_h * (n_w + 1) + 2) * kDim, 0x3f80);
+    return true;
+}
+void Model::vision_idle() {}
 void Model::set_images(std::vector<Image> images) { fake.images = std::move(images); }
 int Model::prompt_chunk() const { return fake.options.prefill_chunk; }
 int Model::feed_unit() const { return kChunk; }
@@ -226,6 +231,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n, std::string&
 
 #include "gguf.h"
 #include "dsv41_adapter.h"
+#include "third_party/iris/png.h"
 
 #include <unistd.h>
 
@@ -623,6 +629,97 @@ int load(Session& t, const std::vector<char>& data) {
     return rc;
 }
 
+bool same_identity(const renza_vision_span& a, const renza_vision_span& b) {
+    const renza_vision_embedding &x = a.embedding, &y = b.embedding;
+    return a.token_start == b.token_start && x.token_count == y.token_count && x.grid_width == y.grid_width &&
+           x.grid_height == y.grid_height && std::memcmp(x.fingerprint, y.fingerprint, sizeof x.fingerprint) == 0 &&
+           x.key == y.key;
+}
+
+bool same_tokens(const renza_tokens& a, const renza_tokens& b) {
+    return a.len == b.len && std::equal(a.v, a.v + a.len, b.v);
+}
+
+void test_plan() {
+    char path[] = "/tmp/renza-dsv41-png-XXXXXX";
+    const int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0);
+    png_image* png = png_create(53, 31, 3);
+    assert(png);
+    for (int i = 0; i < 53 * 31 * 3; ++i) png->data[i] = (uint8_t) (i * 7);
+    assert(png_save(png, path) == 0);
+    png_free(png);
+    const std::vector<char> file = contents(path);
+    assert(unlink(path) == 0);
+    const auto* bytes = reinterpret_cast<const uint8_t*>(file.data());
+
+    Session t;
+    fake.tower = true;
+    renza_vision_embedding encoded{};
+    assert(dsv41_engine_vision_encode_memory(t.e, bytes, file.size(), &encoded, err, sizeof err) == RENZA_OK);
+    renza_tokens appended{}, planned{}, from_cache{};
+    for (renza_tokens* p : {&appended, &planned, &from_cache}) renza_tokens_push(p, 2);
+    renza_vision_span by_rows{}, by_plan{}, by_cache{};
+    assert(dsv41_prompt_append_vision(t.e, &appended, &by_rows, &encoded, err, sizeof err) == RENZA_OK);
+    assert(by_rows.embedding.rows && by_rows.embedding.token_count > 4 && by_rows.embedding.key != 0);
+
+    const uint8_t junk[] = {1, 2, 3};
+    renza_vision_span untouched{};
+    untouched.token_start = 7;
+    assert(dsv41_prompt_plan_vision(t.e, &planned, &untouched, junk, sizeof junk, nullptr, err, sizeof err) ==
+           RENZA_ERROR);
+    assert(planned.len == 1 && untouched.token_start == 7 && untouched.embedding.token_count == 0);
+
+    assert(dsv41_prompt_plan_vision(t.e, &planned, &by_plan, bytes, file.size(), nullptr, err, sizeof err) ==
+           RENZA_OK);
+    assert(!by_plan.embedding.rows && same_identity(by_plan, by_rows) && same_tokens(planned, appended));
+    // A dead engine still plans: nothing the plan reads changes after open.
+    assert(t.sync({2}) == RENZA_OK);
+    fake.feed_error = "an illegal memory access was encountered";
+    assert(t.decode(8, 1) == RENZA_ENGINE_DEAD);
+    assert(dsv41_prompt_plan_vision(t.e, &from_cache, &by_cache, nullptr, 0, &by_rows.embedding, err, sizeof err) ==
+           RENZA_OK);
+    assert(!by_cache.embedding.rows && same_identity(by_cache, by_rows) && same_tokens(from_cache, appended));
+
+    renza_vision_embedding_free(&by_rows.embedding);
+    for (renza_tokens* p : {&appended, &planned, &from_cache}) renza_tokens_free(p);
+}
+
+void test_rowless() {
+    constexpr int count = 4;
+    Session t(16);
+    fake.tower = true;
+    std::vector<float> rows_a(count * kDim), rows_b(count * kDim);
+    for (int r = 0; r < count; ++r) {
+        rows_a[(size_t) r * kDim] = 1.0f + r;
+        rows_b[(size_t) r * kDim] = 5.0f + r;
+    }
+    const auto image = [](uint32_t start, uint8_t mark, float* rows) {
+        renza_vision_span span{};
+        span.token_start = start;
+        span.embedding.rows = rows;
+        span.embedding.token_count = count;
+        span.embedding.grid_width = span.embedding.grid_height = 1;
+        span.embedding.fingerprint[0] = mark;
+        return span;
+    };
+    const auto sync = [&](std::vector<int> ids, std::vector<renza_vision_span> spans) {
+        renza_tokens prompt = {ids.data(), (int) ids.size(), (int) ids.size()};
+        return dsv41_session_sync_multimodal(t.s, &prompt, spans.data(), spans.size(), err, sizeof err);
+    };
+    constexpr int I = kImageToken;
+    renza_vision_span a = image(1, 1, rows_a.data()), b = image(7, 2, rows_b.data());
+    renza_vision_span held_a = a;
+    held_a.embedding.rows = nullptr;
+
+    assert(sync({2, I, I, I, I, 3}, {a}) == RENZA_OK);
+    fake.image_reads.clear();
+    // The held picture without rows; only the new one is read.
+    assert(sync({2, I, I, I, I, 3, 4, I, I, I, I, 5}, {held_a, b}) == RENZA_OK);
+    assert(renza_session_reused(t.s) == 6 && (fake.image_reads == std::vector<uint16_t>{0x40a0, 0x40c0, 0x40e0, 0x4100}));
+    t.history({2, I, I, I, I, 3, 4, I, I, I, I, 5});
+}
+
 void test_save_load() {
     Session t(6);
     char dir[] = "/tmp/renza-dsv41-slots-XXXXXX";
@@ -720,6 +817,8 @@ int main() {
     test_vision();
     test_decode_rewind();
     test_lookup_cool();
+    test_plan();
+    test_rowless();
     test_save_load();
     test_load_refusals();
     assert(unlink(gguf) == 0);

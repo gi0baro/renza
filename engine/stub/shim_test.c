@@ -129,12 +129,15 @@ static ds4_tokens tokens_of(int first, int n) {
     return t;
 }
 
-static bool history_is(ds4_session *s, int first, int n) {
+static bool history_is_tokens(const ds4_tokens *have, int first, int n) {
     ds4_tokens want = tokens_of(first, n);
-    const ds4_tokens *have = ds4_session_tokens(s);
     const bool ok = have->len == n && ds4_tokens_starts_with(have, &want);
     ds4_tokens_free(&want);
     return ok;
+}
+
+static bool history_is(ds4_session *s, int first, int n) {
+    return history_is_tokens(ds4_session_tokens(s), first, n);
 }
 
 static ds4_engine *open_engine(void) {
@@ -395,8 +398,34 @@ static void test_snapshot_unavailable(void) {
     ds4_engine_close(e);
 }
 
+/* The stub has no encoder: its renza_prompt_plan_vision refuses. The shim
+ * passes the refusal through with the prompt and the span unchanged, with or
+ * without a cached identity. */
+static void test_plan_vision(void) {
+    ds4_engine *e = open_engine();
+    ds4_tokens prompt = tokens_of(1, 3);
+    ds4_vision_span span = {.token_start = 77};
+    const uint8_t bytes[] = {0x89, 'P', 'N', 'G'};
+    ds4_vision_embedding cached = {.token_count = 4, .grid_width = 2, .grid_height = 2,
+                                   .fingerprint = {9}};
+    char err[96];
+    for (int i = 0; i < 2; i++) {
+        err[0] = '\0';
+        CHECK(ds4_prompt_plan_vision(e, &prompt, &span, bytes, sizeof(bytes),
+                                     i ? &cached : NULL, err, sizeof(err)) == 0);
+        CHECK(strstr(err, "no vision encoder") != NULL);
+        CHECK(history_is_tokens(&prompt, 1, 3) && span.token_start == 77);
+    }
+    CHECK(ds4_prompt_plan_vision(NULL, &prompt, &span, bytes, sizeof(bytes), NULL,
+                                 err, sizeof(err)) == 0);
+    CHECK(!strcmp(err, "invalid vision prompt input"));
+    ds4_tokens_free(&prompt);
+    ds4_engine_close(e);
+}
+
 int main(void) {
     test_engine_options();
+    test_plan_vision();
     test_windows();
     test_held_token_dropped();
     test_context_end();

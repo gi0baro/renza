@@ -514,6 +514,8 @@ static void random_tool_id(char *dst, size_t dstlen, api_style api) {
 typedef struct server server;
 static void server_image_lock(server *s);
 static void server_image_unlock(server *s);
+static bool server_image_metadata(server *s, const server_image_input *input,
+                                  ds4_vision_embedding *meta);
 static bool server_encode_image(server *s, const server_image_input *input,
                                 ds4_vision_embedding *out,
                                 char *err, size_t errlen);
@@ -608,6 +610,8 @@ typedef struct {
     server_model_syntax model_syntax;
     ds4_tokens prompt;
     ds4_vision_span *images;
+    /* V4.1 encodes only after slot selection (renza: every family). */
+    server_image_input *image_sources;
     char (*image_markers)[SERVER_IMAGE_MARKER_BYTES];
     size_t image_count;
     char *model;
@@ -840,8 +844,11 @@ static bool request_validate_ignore_eos(const request *r,
 
 static void request_free(request *r) {
     ds4_tokens_free(&r->prompt);
-    for (size_t i = 0; i < r->image_count; i++)
+    for (size_t i = 0; i < r->image_count; i++) {
         ds4_vision_embedding_free(&r->images[i].embedding);
+        if (r->image_sources) free(r->image_sources[i].encoded);
+    }
+    free(r->image_sources);
     free(r->images);
     free(r->image_markers);
     free(r->model);
@@ -3663,15 +3670,25 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
     }
 
     bool ok = true;
-    server_image_lock(s);
-    for (size_t i = 0; i < count; i++) {
-        if (!server_encode_image(s, inputs[i], &embeddings[i], err, errlen)) {
-            ok = false;
-            break;
+    /* renza: every family places its images without the encoder. */
+    const bool defer = ds4_engine_is_deepseek41(e) || ds4_engine_is_qwen4(e) ||
+                       ds4_engine_is_mistral5(e);
+    if (defer) {
+        /* Don't run the vision tower in the HTTP parser. Most images in a
+         * tool request already belong to a live session. We need just their
+         * identity and length here to route the request to that session. */
+        r->image_sources = xmalloc(count * sizeof(*r->image_sources));
+    } else {
+        server_image_lock(s);
+        for (size_t i = 0; i < count; i++) {
+            if (!server_encode_image(s, inputs[i], &embeddings[i], err, errlen)) {
+                ok = false;
+                break;
+            }
         }
+        server_image_unlock(s);
+        if (!ok) goto done;
     }
-    server_image_unlock(s);
-    if (!ok) goto done;
 
     r->images = xmalloc(count * sizeof(r->images[0]));
     r->image_markers = xmalloc(count * sizeof(r->image_markers[0]));
@@ -3687,12 +3704,24 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
         char *prefix = xstrndup(cursor, (size_t)(marker - cursor));
         ds4_tokenize_rendered_chat(e, prefix, &r->prompt);
         free(prefix);
-        /* Even the host-side append can read the adapter's failure state. */
-        server_image_lock(s);
-        ok = ds4_prompt_append_vision(e, &r->prompt, &r->images[i],
-                                      &embeddings[i], err, errlen);
-        server_image_unlock(s);
-        if (!ok) break;
+        if (defer) {
+            ds4_vision_embedding meta;
+            bool hit = server_image_metadata(s, inputs[i], &meta);
+            /* renza: the family-neutral call; it reads nothing a sync writes. */
+            ok = ds4_prompt_plan_vision(e, &r->prompt, &r->images[i],
+                    inputs[i]->encoded, inputs[i]->encoded_len, hit ? &meta : NULL,
+                    err, errlen);
+            if (!ok) break;
+            r->image_sources[i] = *inputs[i];
+            inputs[i]->encoded = NULL; /* The request now owns these bytes. */
+        } else {
+            /* Even the host-side append can read the adapter's failure state. */
+            server_image_lock(s);
+            ok = ds4_prompt_append_vision(e, &r->prompt, &r->images[i],
+                                          &embeddings[i], err, errlen);
+            server_image_unlock(s);
+            if (!ok) break;
+        }
         r->image_count++;
         memcpy(r->image_markers[i], inputs[i]->marker, sizeof(r->image_markers[i]));
         cursor = marker + strlen(inputs[i]->marker);
@@ -3704,16 +3733,7 @@ done:
         ds4_vision_embedding_free(&embeddings[i]);
     free(embeddings);
     free(inputs);
-    if (!ok) {
-        ds4_tokens_free(&r->prompt);
-        for (size_t i = 0; i < r->image_count; i++)
-            ds4_vision_embedding_free(&r->images[i].embedding);
-        free(r->images);
-        free(r->image_markers);
-        r->image_markers = NULL;
-        r->images = NULL;
-        r->image_count = 0;
-    }
+    /* On failure the parser calls request_free() for the completed spans. */
     return ok;
 }
 
@@ -10431,22 +10451,29 @@ static void server_image_cache_clear(server_image_cache *cache) {
     cache->clock = 0;
 }
 
-static bool server_image_cache_get(server_image_cache *cache,
-                                   const server_image_input *input,
-                                   ds4_vision_embedding *out) {
+static server_image_cache_entry *server_image_cache_find(server_image_cache *cache,
+                                                         const server_image_input *input) {
     for (size_t i = 0; i < SERVER_IMAGE_CACHE_ENTRIES; i++) {
         server_image_cache_entry *entry = &cache->entries[i];
         if (!entry->encoded || entry->encoded_len != input->encoded_len ||
             memcmp(entry->encoded, input->encoded, input->encoded_len)) continue;
-        float *data = malloc(entry->data_bytes);
-        if (!data) return false;
-        memcpy(data, entry->embedding.data, entry->data_bytes);
-        *out = entry->embedding;
-        out->data = data;
         entry->used = ++cache->clock;
-        return true;
+        return entry;
     }
-    return false;
+    return NULL;
+}
+
+static bool server_image_cache_get(server_image_cache *cache,
+                                   const server_image_input *input,
+                                   ds4_vision_embedding *out) {
+    server_image_cache_entry *entry = server_image_cache_find(cache, input);
+    if (!entry) return false;
+    float *data = malloc(entry->data_bytes);
+    if (!data) return false;
+    memcpy(data, entry->embedding.data, entry->data_bytes);
+    *out = entry->embedding;
+    out->data = data;
+    return true;
 }
 
 /* Cache only successful encodes. Exact byte keys avoid trusting a client hash;
@@ -10576,6 +10603,22 @@ static void server_decode_step_lock(server *s) {
     while (s->image_requests) pthread_cond_wait(&s->model_cv, &s->model_mu);
     pthread_mutex_unlock(&s->model_mu);
     pthread_mutex_lock(&s->inference_mu);
+}
+
+/* Do not copy megabytes of rows just to check the live prefix. */
+static bool server_image_metadata(server *s, const server_image_input *input,
+                                  ds4_vision_embedding *meta) {
+    /* renza: the cache is under inference_mu, and the HTTP parser takes it
+     * with the image lock's priority, so a writer's next decode step steps
+     * aside for this short lookup instead of winning the mutex again. */
+    server_image_lock(s);
+    server_image_cache_entry *entry = server_image_cache_find(&s->image_cache, input);
+    if (entry) {
+        *meta = entry->embedding;
+        meta->data = NULL;
+    }
+    server_image_unlock(s);
+    return entry != NULL;
 }
 
 /* The caller holds inference_mu across cache lookup and encoder execution. */
@@ -12032,7 +12075,8 @@ static bool build_live_prompt_suffix(server *s, server_slot *slot,
     ds4_tokens prompt = {0};
     ds4_tokens_copy(&prompt, live);
     const char *cursor = suffix;
-    const int wrapper = ds4_engine_is_glm_dsa(s->engine) ? 1 : 0;
+    /* renza: Qwen's pads sit between a vision-start and a vision-end token too. */
+    const int wrapper = ds4_engine_is_glm_dsa(s->engine) || ds4_engine_is_qwen4(s->engine) ? 1 : 0;
     for (size_t i = old_count; i < req->image_count; i++) {
         const char *marker = strstr(cursor, req->image_markers[i]);
         int64_t start = (int64_t)req->images[i].token_start - wrapper;
@@ -13047,14 +13091,115 @@ static int server_multimodal_resume_pos(ds4_session *session,
         ds4_session_vision_prefix_matches(session, images, image_count));
 }
 
+static void server_prefill_keepalive(server_prefill_progress *p, double now) {
+    /* Keep the HTTP/SSE connection alive while prefill runs.  We write the SSE
+     * response headers the first time the callback fires and then emit a
+     * comment line (`:` prefix, ignored by SSE clients) every few seconds.
+     * A failed write marks the job cancelled; the session callback then stops
+     * prefill at the next backend-safe boundary. */
+    if (p->stream && p->fd >= 0 && !p->stream_failed) {
+        if (!p->headers_sent) {
+            p->headers_sent = true;
+            if (sse_headers(p->fd, p->enable_cors)) {
+                p->last_keepalive = now;
+            } else {
+                p->stream_failed = true;
+                job_mark_cancelled(p->request_job);
+                return;
+            }
+        } else if (!sse_keepalive(p->fd, &p->last_keepalive, now, ": prefill\n\n")) {
+            p->stream_failed = true;
+            job_mark_cancelled(p->request_job);
+        }
+    }
+}
+
+/* renza: ds4 compares DeepSeek's block, which is the image's rows alone.
+ * Qwen wraps the rows in vision start / end tokens (token_start at the first
+ * pad) and Mistral 5 counts its break / end tokens in token_count, so compare
+ * the whole freshly appended block at the offset where the two token_starts
+ * coincide, and the two token counts. */
+static bool server_image_block_matches(const ds4_tokens *prompt,
+                                       const ds4_vision_span *planned,
+                                       const ds4_tokens *block,
+                                       const ds4_vision_span *ready) {
+    if (planned->token_start < ready->token_start) return false;
+    const uint64_t at = planned->token_start - ready->token_start;
+    return at + (uint64_t)block->len <= (uint64_t)prompt->len &&
+           ready->embedding.token_count == planned->embedding.token_count &&
+           !memcmp(prompt->v + at, block->v, (size_t)block->len * sizeof(int)) &&
+           !memcmp(planned->embedding.fingerprint, ready->embedding.fingerprint,
+                   sizeof(planned->embedding.fingerprint));
+}
+
+/* The client can resend hundreds of images on every tool call. Once the
+ * slot and exact prompt are known, historical images need only identities.
+ * Recheck on every sync, including generation rewinds that may need a full
+ * replay. Keep the original bytes until the request is released. */
+static int server_prepare_images(server *s, server_slot *slot,
+                                 const ds4_tokens *prompt, const request *r,
+                                 server_prefill_progress *progress,
+                                 char *err, size_t errlen) {
+    if (!r->image_sources) return 0;
+    pthread_mutex_lock(&s->inference_mu);
+    int live = server_multimodal_resume_pos(slot->session, prompt,
+                                           r->images, r->image_count);
+    pthread_mutex_unlock(&s->inference_mu);
+    size_t reused = 0;
+    for (size_t i = 0; i < r->image_count; i++) {
+        ds4_vision_span *span = &r->images[i];
+        const uint64_t end = (uint64_t)span->token_start + span->embedding.token_count;
+        if (end <= (uint64_t)live) {
+            reused++;
+            continue;
+        }
+        if (span->embedding.data) continue;
+        if (progress) server_prefill_keepalive(progress, now_sec());
+        if (g_stop_requested || slot_job_cancelled(slot)) return DS4_SESSION_SYNC_INTERRUPTED;
+        if (!server_prefill_enter(s, slot)) return DS4_SESSION_SYNC_INTERRUPTED;
+        ds4_vision_embedding raw = {0};
+        bool ok = server_encode_image(s, &r->image_sources[i], &raw, err, errlen);
+        if (!ok) {
+            server_prefill_leave(s);
+            return 1;
+        }
+
+        ds4_tokens block = {0};
+        ds4_vision_span ready = {0};
+        /* renza: still under the engine's lock. The DeepSeek and Mistral 5
+         * appends read the adapter's dead flag and message, which a failing
+         * engine call on another thread writes. */
+        ok = ds4_prompt_append_vision(s->engine, &block, &ready, &raw, err, errlen);
+        server_prefill_leave(s);
+        ds4_vision_embedding_free(&raw);
+        if (ok && !server_image_block_matches(prompt, span, &block, &ready)) {
+            snprintf(err, errlen, "image does not match planned prompt");
+            ds4_vision_embedding_free(&ready.embedding);
+            ok = false;
+        }
+        ds4_tokens_free(&block);
+        if (!ok) return 1;
+        span->embedding = ready.embedding;
+    }
+    if (reused) server_log(DS4_LOG_KVCACHE,
+        "ds4-server: reused %zu/%zu images from live KV", reused, r->image_count);
+    return 0;
+}
+
 static int server_session_sync_multimodal(server *s, server_slot *slot,
                                           const ds4_tokens *prompt,
-                                          const ds4_vision_span *images,
-                                          size_t image_count,
+                                          const request *r,
+                                          server_prefill_progress *progress,
                                           char *err, size_t errlen) {
+    const ds4_vision_span *images = r->images;
+    const size_t image_count = r->image_count;
     if (!image_count)
         return server_session_sync(s, slot, prompt, err, errlen);
     if (!s || !slot || !prompt || !images) return 1;
+    /* renza: a rewind's rebuild (no progress) restarts above the prompt and
+     * reads no picture. */
+    int rc = progress ? server_prepare_images(s, slot, prompt, r, progress, err, errlen) : 0;
+    if (rc) return rc;
     if (!s->batched_mode) {
         if (!server_prefill_enter(s, slot)) return DS4_SESSION_SYNC_INTERRUPTED;
         int rc = ds4_session_sync_multimodal(slot->session, prompt,
@@ -13159,7 +13304,7 @@ static int server_generation_rewind(server *s, server_slot *slot,
     bool rebuild = ds4_session_common_prefix(slot->session, &prefix) != prefix.len;
     pthread_mutex_unlock(&s->inference_mu);
     int rc = rebuild ? server_session_sync_multimodal(s, slot, &prefix,
-        r->images, r->image_count, err, errlen) : 0;
+        r, NULL, err, errlen) : 0;
     ds4_tokens_free(&prefix);
     if (rc == 0 && resample)
         rc = server_eval_token(s, slot, last_token, err, errlen);
@@ -13247,29 +13392,6 @@ static void log_tool_calls_summary(const char *ctx, const tool_calls *calls,
                names.ptr ? names.ptr : "");
     buf_free(&ids);
     buf_free(&names);
-}
-
-static void server_prefill_keepalive(server_prefill_progress *p, double now) {
-    /* Keep the HTTP/SSE connection alive while prefill runs.  We write the SSE
-     * response headers the first time the callback fires and then emit a
-     * comment line (`:` prefix, ignored by SSE clients) every few seconds.
-     * A failed write marks the job cancelled; the session callback then stops
-     * prefill at the next backend-safe boundary. */
-    if (p->stream && p->fd >= 0 && !p->stream_failed) {
-        if (!p->headers_sent) {
-            p->headers_sent = true;
-            if (sse_headers(p->fd, p->enable_cors)) {
-                p->last_keepalive = now;
-            } else {
-                p->stream_failed = true;
-                job_mark_cancelled(p->request_job);
-                return;
-            }
-        } else if (!sse_keepalive(p->fd, &p->last_keepalive, now, ": prefill\n\n")) {
-            p->stream_failed = true;
-            job_mark_cancelled(p->request_job);
-        }
-    }
 }
 
 static void server_progress_cb(void *ud, const char *event, int current, int total) {
@@ -14546,7 +14668,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
 
     int prompt_sync_rc = multimodal ?
         server_session_sync_multimodal(s, slot, prompt_for_sync,
-                                       j->req.images, j->req.image_count,
+                                       &j->req, &progress,
                                        err, sizeof(err)) :
         server_session_sync(s, slot, prompt_for_sync, err, sizeof(err));
     if (prompt_sync_rc != 0) {
@@ -17718,6 +17840,118 @@ static void test_multimodal_prefill_resume_frontier(void) {
     TEST_ASSERT(server_multimodal_resume_frontier(160, 159, 170, true) == 0);
     TEST_ASSERT(server_multimodal_resume_frontier(160, 160, 159, true) == 0);
     TEST_ASSERT(server_multimodal_resume_frontier(160, 160, 170, false) == 0);
+}
+
+static void test_block_case(const int *prompt, int prompt_len, uint32_t planned_start,
+                            const int *block, int block_len, uint32_t ready_start,
+                            uint32_t count, uint8_t ready_fp, bool want) {
+    ds4_tokens p = {.v = (int *)prompt, .len = prompt_len};
+    ds4_tokens b = {.v = (int *)block, .len = block_len};
+    ds4_vision_span planned = {.token_start = planned_start,
+                               .embedding = {.token_count = count, .fingerprint = {7}}};
+    ds4_vision_span ready = {.token_start = ready_start,
+                             .embedding = {.token_count = count, .fingerprint = {ready_fp}}};
+    TEST_ASSERT(server_image_block_matches(&p, &planned, &b, &ready) == want);
+}
+
+/* The planned prompt against a fresh append, in the three layouts. */
+static void test_server_image_block_matches(void) {
+    /* DeepSeek: the block is the image token, token_count times. */
+    const int ds[] = {1, 2, 9, 9, 9, 3}, ds_block[] = {9, 9, 9};
+    test_block_case(ds, 6, 2, ds_block, 3, 0, 3, 7, true);
+    test_block_case(ds, 6, 2, ds_block, 3, 0, 3, 8, false); /* other pixels */
+    test_block_case(ds, 6, 1, ds_block, 3, 0, 3, 7, false);
+    test_block_case(ds, 6, 4, ds_block, 3, 0, 3, 7, false); /* past the prompt */
+    ds4_tokens p = {.v = (int *)ds, .len = 6}, b = {.v = (int *)ds_block, .len = 3};
+    ds4_vision_span planned = {.token_start = 2, .embedding = {.token_count = 3}};
+    ds4_vision_span ready = {.token_start = 0, .embedding = {.token_count = 2}};
+    TEST_ASSERT(!server_image_block_matches(&p, &planned, &b, &ready));
+
+    /* Qwen: vision start, token_count pads, vision end; token_start at the
+     * first pad. */
+    const int qw[] = {1, 7, 9, 9, 9, 8, 2}, qw_block[] = {7, 9, 9, 9, 8};
+    test_block_case(qw, 7, 2, qw_block, 5, 1, 3, 7, true);
+    test_block_case(qw, 7, 2, qw_block, 5, 1, 3, 8, false);
+    test_block_case(qw, 5, 2, qw_block, 5, 1, 3, 7, false); /* end token cut */
+    test_block_case(qw, 7, 0, qw_block, 5, 1, 3, 7, false);
+    /* The pads alone, without their wrapper, are not the image. */
+    const int bare[] = {1, 9, 9, 9, 2};
+    test_block_case(bare, 5, 1, qw_block, 5, 1, 3, 7, false);
+
+    /* Mistral 5: [IMG] rows separated by [IMG_BREAK], closed by [IMG_END],
+     * all counted in token_count. A 2x2 grid against a 5x1 grid of the same
+     * count. */
+    const int mi[] = {1, 10, 10, 11, 10, 10, 12, 2};
+    const int mi_block[] = {10, 10, 11, 10, 10, 12}, mi_row[] = {10, 10, 10, 10, 10, 12};
+    test_block_case(mi, 8, 1, mi_block, 6, 0, 6, 7, true);
+    test_block_case(mi, 8, 1, mi_block, 6, 0, 6, 8, false);
+    test_block_case(mi, 8, 1, mi_row, 6, 0, 6, 7, false);
+    test_block_case(mi, 8, 2, mi_block, 6, 0, 6, 7, false);
+}
+
+/* server_prepare_images on the stub: it encodes only images past the live
+ * frontier that have no rows. The test server has no engine, so an encode
+ * that reaches the encoder fails with "invalid vision input", and a cache
+ * hit fails at the append with "invalid vision prompt input". */
+static void test_server_prepare_images(void) {
+    server s = {0};
+    pthread_mutex_init(&s.inference_mu, NULL);
+    pthread_mutex_init(&s.model_mu, NULL);
+    pthread_cond_init(&s.model_cv, NULL);
+    int ids[20];
+    for (int i = 0; i < 20; i++) ids[i] = 100 + i;
+    ds4_tokens prompt = {.v = ids, .len = 20};
+    uint8_t first = 1, second = 2;
+    server_image_input sources[2] = {
+        {.encoded = &first, .encoded_len = 1}, {.encoded = &second, .encoded_len = 1},
+    };
+    ds4_vision_span images[2] = {
+        {.token_start = 2, .embedding = {.token_count = 4, .fingerprint = {1}}},
+        {.token_start = 14, .embedding = {.token_count = 3, .fingerprint = {2}}},
+    };
+    request r = {.images = images, .image_sources = sources, .image_count = 2};
+    float rows[2] = {0};
+    ds4_vision_embedding cached = {.data = rows, .token_count = 1};
+    server_image_cache_put(&s.image_cache, &sources[1], &cached, 2, SERVER_IMAGE_CACHE_BYTES);
+    server_slot slot = {0};
+    char err[96];
+
+    /* The session holds the first image: only the second is prepared. */
+    slot.session = ds4_session_new_test_checkpoint(ids, 12);
+    ds4_session_set_test_images(slot.session, images, 1);
+    err[0] = '\0';
+    TEST_ASSERT(server_prepare_images(&s, &slot, &prompt, &r, NULL, err, sizeof(err)) == 1);
+    TEST_ASSERT(!strcmp(err, "invalid vision prompt input"));
+    /* An image past the frontier that has its rows is left as it is. */
+    images[1].embedding.data = rows;
+    TEST_ASSERT(server_prepare_images(&s, &slot, &prompt, &r, NULL, err, sizeof(err)) == 0);
+    images[1].embedding.data = NULL;
+    ds4_session_free_test_checkpoint(slot.session);
+
+    /* Both held: nothing is prepared. */
+    slot.session = ds4_session_new_test_checkpoint(ids, 20);
+    ds4_session_set_test_images(slot.session, images, 2);
+    TEST_ASSERT(server_prepare_images(&s, &slot, &prompt, &r, NULL, err, sizeof(err)) == 0);
+    ds4_session_free_test_checkpoint(slot.session);
+
+    /* A conversation edited before the images: every image is prepared, the
+     * first one first. */
+    ids[1] = 1;
+    slot.session = ds4_session_new_test_checkpoint(ids, 12);
+    ds4_session_set_test_images(slot.session, images, 1);
+    ids[1] = 101;
+    err[0] = '\0';
+    TEST_ASSERT(server_prepare_images(&s, &slot, &prompt, &r, NULL, err, sizeof(err)) == 1);
+    TEST_ASSERT(!strcmp(err, "invalid vision input"));
+    ds4_session_free_test_checkpoint(slot.session);
+
+    /* Without sources (the encoder ran in the parser) nothing is prepared. */
+    r.image_sources = NULL;
+    TEST_ASSERT(server_prepare_images(&s, &slot, &prompt, &r, NULL, err, sizeof(err)) == 0);
+    server_image_cache_clear(&s.image_cache);
+    pthread_cond_destroy(&s.model_cv);
+    pthread_mutex_destroy(&s.model_mu);
+    pthread_mutex_destroy(&s.inference_mu);
 }
 
 static void test_batched_live_continuation_slot_binding(void) {
@@ -23335,6 +23569,30 @@ static void test_cancel_job_destroy(job *j) {
     pthread_mutex_destroy(&j->mu);
 }
 
+static void test_vision_prefill_keepalive(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) {
+        TEST_ASSERT(false);
+        return;
+    }
+    job j;
+    test_cancel_job_init(&j);
+    server_prefill_progress p = {.request_job = &j, .fd = sv[0], .stream = true};
+    server_prefill_keepalive(&p, 1);
+    TEST_ASSERT(p.headers_sent && !p.stream_failed && !p.seen);
+    server_prefill_keepalive(&p, 2);
+    server_prefill_keepalive(&p, 6);
+    /* The first text prefill callback shares the vision stream. */
+    server_progress_cb(&p, "prefill_display", 1, 2);
+    char bytes[1024] = {0};
+    ssize_t n = recv(sv[1], bytes, sizeof(bytes)-1, MSG_DONTWAIT);
+    TEST_ASSERT(n > 0 && strstr(bytes, "text/event-stream") && strstr(bytes, ": prefill"));
+    TEST_ASSERT(n > 0 && !strstr(bytes + 1, "HTTP/"));
+    close(sv[0]);
+    close(sv[1]);
+    test_cancel_job_destroy(&j);
+}
+
 static void test_cancelled_progress_callback_is_inert(void) {
     job j;
     test_cancel_job_init(&j);
@@ -24968,6 +25226,33 @@ static void test_server_image_embedding_cache(void) {
         ds4_vision_embedding_free(&out);
     }
     server_image_cache_clear(&cache);
+
+    /* The parser's lookup: an entry's identity without a copy of its rows. */
+    server s = {0};
+    pthread_mutex_init(&s.inference_mu, NULL);
+    pthread_mutex_init(&s.model_mu, NULL);
+    pthread_cond_init(&s.model_cv, NULL);
+    src.data = data;
+    src.token_count = 1;
+    src.grid_width = 3;
+    key = 4;
+    server_image_cache_put(&s.image_cache, &input, &src, 2, budget);
+    server_image_cache_entry *entry = server_image_cache_find(&s.image_cache, &input);
+    TEST_ASSERT(entry && entry->embedding.data != data && entry->used == s.image_cache.clock);
+    const uint64_t used = entry ? entry->used : 0;
+    ds4_vision_embedding meta = {0};
+    TEST_ASSERT(server_image_metadata(&s, &input, &meta));
+    TEST_ASSERT(!meta.data && meta.token_count == 1 && meta.grid_width == 3 &&
+                meta.width == 42 && meta.fingerprint[0] == 7);
+    TEST_ASSERT(entry && entry->used > used && s.image_requests == 0);
+    key = 5;
+    TEST_ASSERT(!server_image_cache_find(&s.image_cache, &input));
+    meta = (ds4_vision_embedding){0};
+    TEST_ASSERT(!server_image_metadata(&s, &input, &meta) && meta.token_count == 0);
+    server_image_cache_clear(&s.image_cache);
+    pthread_cond_destroy(&s.model_cv);
+    pthread_mutex_destroy(&s.model_mu);
+    pthread_mutex_destroy(&s.inference_mu);
 }
 
 static void test_deepseek41_server_stream(void) {
@@ -25154,6 +25439,8 @@ static void ds4_server_unit_tests_run(void) {
     test_batched_prefill_round_robin();
     test_mixed_prefill_quantum_option();
     test_multimodal_prefill_resume_frontier();
+    test_server_image_block_matches();
+    test_server_prepare_images();
     test_batched_live_continuation_slot_binding();
     test_live_continuation_contract();
     test_slot_probe_and_routing_scores();
@@ -25302,6 +25589,7 @@ static void ds4_server_unit_tests_run(void) {
     test_live_prefix_rewind_target();
     test_client_socket_nonblocking_flag();
     test_client_disconnect_probe();
+    test_vision_prefill_keepalive();
     test_cancelled_progress_callback_is_inert();
     test_waiting_job_cancels_on_client_close();
     test_cancel_unlinks_queued_jobs();

@@ -259,6 +259,16 @@ uint32_t renza_vision_encoder_embd_dim(const renza_vision_encoder *enc) {
     return enc->w.n_out;
 }
 
+/* Everything of *out but rows, so that an encode and a plan of the same image agree. */
+static void describe_rows(const renza_vision_encoder *enc, const renza_image *image,
+                          const renza_image_patches *patches, renza_vision_rows *out) {
+    out->token_count = patches->image_token_count;
+    out->embd_dim = enc->w.n_out;
+    out->grid_width = patches->grid_width / enc->w.n_merge;
+    out->grid_height = patches->grid_height / enc->w.n_merge;
+    memcpy(out->fingerprint, image->fingerprint, sizeof(out->fingerprint));
+}
+
 bool renza_vision_encoder_encode(renza_vision_encoder *enc, const uint8_t *encoded, size_t encoded_len,
                                  const renza_vision_lender *lender, renza_vision_rows *out,
                                  char *err, size_t errlen) {
@@ -271,13 +281,22 @@ bool renza_vision_encoder_encode(renza_vision_encoder *enc, const uint8_t *encod
                                               &patches, lender, err, errlen);
     if (ok) {
         out->rows = rows;
-        out->token_count = patches.image_token_count;
-        out->embd_dim = enc->w.n_out;
-        out->grid_width = patches.grid_width / enc->w.n_merge;
-        out->grid_height = patches.grid_height / enc->w.n_merge;
-        memcpy(out->fingerprint, image.fingerprint, sizeof(out->fingerprint));
+        describe_rows(enc, &image, &patches, out);
     }
     renza_image_patches_free(&patches);
+    renza_image_free(&image);
+    return ok;
+}
+
+bool renza_vision_encoder_plan(const renza_vision_encoder *enc, const uint8_t *encoded, size_t encoded_len,
+                               renza_vision_rows *out, char *err, size_t errlen) {
+    memset(out, 0, sizeof(*out));
+    renza_image image = {0};
+    if (!renza_image_decode_memory(&image, encoded, encoded_len, err, errlen)) return false;
+    renza_image_patches size;
+    const bool ok = renza_image_size_qwen4(&size, image.width, image.height, RENZA_VISION_MIN_TOKENS,
+                                           enc->max_tokens, err, errlen);
+    if (ok) describe_rows(enc, &image, &size, out);
     renza_image_free(&image);
     return ok;
 }

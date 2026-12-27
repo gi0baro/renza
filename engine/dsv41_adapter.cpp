@@ -187,6 +187,18 @@ bool vision_prefix_matches(const renza_session* s, int pos, const renza_vision_s
     return renza_session_vision_prefix_matches(&prefix, images, count);
 }
 
+void set_identity(renza_vision_embedding& out, const uint8_t* fingerprint) {
+    std::memcpy(out.fingerprint, fingerprint, sizeof out.fingerprint);
+    for (int i = 0; i < 8; ++i) out.key |= (uint64_t) fingerprint[i] << (8 * i);
+}
+
+// token_count copies of the image token, the marker rows' included.
+void place_image(int token, renza_tokens* prompt, renza_vision_span* span, const renza_vision_embedding& embedding) {
+    span->token_start = (uint32_t) prompt->len;
+    for (uint32_t i = 0; i < embedding.token_count; ++i) renza_tokens_push(prompt, token);
+    span->embedding = embedding;
+}
+
 uint64_t slot_word(const uint8_t* bytes) {
     uint64_t value;
     std::memcpy(&value, bytes, sizeof value);
@@ -281,8 +293,7 @@ int dsv41_engine_vision_encode_memory(renza_engine* e, const uint8_t* encoded, s
     out->token_count = canvas.token_count;
     out->grid_width = canvas.llm_grid_width;
     out->grid_height = canvas.llm_grid_height;
-    std::memcpy(out->fingerprint, fingerprint, sizeof fingerprint);
-    for (int i = 0; i < 8; ++i) out->key |= (uint64_t) fingerprint[i] << (8 * i);
+    set_identity(*out, fingerprint);
     return RENZA_OK;
 }
 
@@ -293,10 +304,32 @@ int dsv41_prompt_append_vision(const renza_engine* e, renza_tokens* prompt, renz
     const int token = b.model.image_token();
     if (token < 0) return error(err, errlen, kNoVision);
     if (!embedding->rows || !embedding->token_count) return error(err, errlen, "empty DeepSeek image embedding");
-    span->token_start = (uint32_t) prompt->len;
-    for (uint32_t i = 0; i < embedding->token_count; ++i) renza_tokens_push(prompt, token);
-    span->embedding = *embedding;
+    place_image(token, prompt, span, *embedding);
     *embedding = {};
+    return RENZA_OK;
+}
+
+int dsv41_prompt_plan_vision(const renza_engine* e, renza_tokens* prompt, renza_vision_span* span,
+                             const uint8_t* encoded, size_t encoded_len, const renza_vision_embedding* cached,
+                             char* err, size_t errlen) {
+    // The image token is fixed at load: no lock, and no look at dead.
+    const int token = backend(e).model.image_token();
+    if (token < 0) return error(err, errlen, kNoVision);
+    renza_vision_embedding planned{};
+    if (cached) {
+        planned = *cached;
+        planned.rows = nullptr;
+    } else {
+        renza_image image;
+        if (!renza_image_decode_memory(&image, encoded, encoded_len, err, errlen)) return RENZA_ERROR;
+        const bool counted = renza_deepseek41_image_grid(&image, &planned.grid_width, &planned.grid_height,
+                                                         &planned.token_count, err, errlen);
+        static_assert(sizeof planned.fingerprint == sizeof image.fingerprint);
+        set_identity(planned, image.fingerprint);
+        renza_image_free(&image);
+        if (!counted) return RENZA_ERROR;
+    }
+    place_image(token, prompt, span, planned);
     return RENZA_OK;
 }
 
@@ -347,7 +380,7 @@ int dsv41_session_sync_multimodal(renza_session* s, const renza_tokens* prompt, 
     for (size_t i = 0; i < image_count; ++i) {
         const renza_vision_span& span = images[i];
         const uint32_t start = span.token_start;
-        if (start < end || !span.embedding.rows || !span.embedding.token_count)
+        if (start < end || !span.embedding.token_count)
             return error(err, errlen, "invalid DeepSeek image span");
         end = (uint64_t) start + span.embedding.token_count;
         if (end > (uint64_t) n ||
