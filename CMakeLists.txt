@@ -51,7 +51,9 @@ if(RENZA_BUILD_STRATA_TESTS)
     add_custom_target(renza-strata-tests DEPENDS ${strata_cpu_tests} renza-ncx-mxfp4-test)
     add_test(NAME strata-cpu-tests-build
         COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target renza-strata-tests)
-    set_tests_properties(strata-cpu-tests-build PROPERTIES FIXTURES_SETUP strata_cpu_tests TIMEOUT 600)
+    # RESOURCE_LOCK build_dir: ctest -j must not run two builds in one build directory (they corrupt .ninja_deps)
+    set_tests_properties(strata-cpu-tests-build PROPERTIES FIXTURES_SETUP strata_cpu_tests TIMEOUT 600
+        RESOURCE_LOCK build_dir)
 endif()
 
 # ds4's Makefile flags on Linux; -O3 and -g are set here, so the build-type
@@ -96,7 +98,7 @@ target_link_libraries(renza-vision PRIVATE renza_vision)
 
 add_test(NAME renza-vision-build
     COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target renza-vision)
-set_tests_properties(renza-vision-build PROPERTIES FIXTURES_SETUP renza_vision_cli)
+set_tests_properties(renza-vision-build PROPERTIES FIXTURES_SETUP renza_vision_cli RESOURCE_LOCK build_dir)
 add_test(NAME renza-vision-mistral5
     COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/vision/test/mistral5.py" $<TARGET_FILE:renza-vision>)
 set_tests_properties(renza-vision-mistral5 PROPERTIES FIXTURES_REQUIRED renza_vision_cli)
@@ -212,7 +214,8 @@ target_compile_options(renza-strata-open-test PRIVATE ${RENZA_C_FLAGS})
 target_link_libraries(renza-strata-open-test PRIVATE renza_engine_cuda)
 add_test(NAME renza-strata-open-test-build
     COMMAND ${CMAKE_COMMAND} --build "${CMAKE_BINARY_DIR}" --target renza-strata-open-test)
-set_tests_properties(renza-strata-open-test-build PROPERTIES FIXTURES_SETUP renza_strata_open TIMEOUT 1800)
+set_tests_properties(renza-strata-open-test-build PROPERTIES FIXTURES_SETUP renza_strata_open TIMEOUT 1800
+    RESOURCE_LOCK build_dir)
 add_test(NAME renza-strata-open-test COMMAND renza-strata-open-test)
 set_tests_properties(renza-strata-open-test PROPERTIES FIXTURES_REQUIRED renza_strata_open)
 
