@@ -53,7 +53,8 @@ case $1 in
     nemochonk)
         # Integer kernels. Writing: NCX_EXP_I8=1 (experts), NCX_IQ_FP32=0 (dense weights).
         # Reading a prompt: NCX_GROUPED_I8=1; set it to 0 to read in floating point again (about 25% slower).
-        export NCX_EXP_I8=1 NCX_IQ_FP32=0 NCX_GROUPED_I8=1
+        # NCX_OVERLAP=0: the mixer on a second stream is no faster on this card and costs 85 hot experts.
+        export NCX_EXP_I8=1 NCX_IQ_FP32=0 NCX_GROUPED_I8=1 NCX_OVERLAP=0
         args=(
             -c 1000000
             -m "$RENZA_MODELS/nemochonk-nano/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf"
