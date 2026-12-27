@@ -654,6 +654,13 @@ template<int TY> struct Split;
 template<int TY> inline constexpr bool kSplit = false;
 template<int TY> inline constexpr bool kStageIqGrid = (TY == 16 || TY == 17 || TY == 22 || TY == 29);
 
+__device__ __forceinline__ int iq2_swar_neg(uint32_t g, uint32_t nib) {
+    // All iq2*_grid bytes are in {8, 25, 43} (>= 1), so (g ^ m) + b negates 1-bit masked bytes with no carry.
+    const uint32_t b = ((nib & 0x0Fu) * 0x00204081u) & 0x01010101u;
+    const uint32_t m = (b << 8) - b;
+    return (int) ((g ^ m) + b);
+}
+
 template<> inline constexpr bool kSplit<16> = true;
 template<> struct Split<16> {   // IQ2_XXS
     struct W { int g[8]; int ls; float dw; };
@@ -663,18 +670,24 @@ template<> struct Split<16> {   // IQ2_XXS
         const int q2 = get_int_b2(bq2->qs, iqs);
         const uint8_t* aux8 = (const uint8_t*) &q2;
         const uint32_t aux32 = get_int_b2(bq2->qs, iqs + 1);
-        const uint2* grid_lut;
-        if constexpr (STAGE_GRID) grid_lut = (const uint2*) s_grid;
-        else grid_lut = (const uint2*) iq2xxs_grid;
+        const uint2* grid_lut = STAGE_GRID ? nullptr : (const uint2*) iq2xxs_grid;
         W r;
 #pragma unroll
         for (int k0 = 0; k0 < 8; k0 += 2) {
-            const uint2 grid_pos = grid_lut[aux8[k0 / 2]];
-            const uint32_t signs = unpack_ksigns(aux32 >> (7 * k0 / 2));
-            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-            r.g[k0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
-            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-            r.g[k0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
+            const uint32_t idx = aux8[k0 / 2];
+            const uint32_t v = (aux32 >> (7 * k0 / 2)) & 0x7Fu;
+            const uint32_t s = v | ((__popc(v) & 1u) << 7);
+            uint32_t gx, gy;
+            if constexpr (STAGE_GRID) {
+                gx = s_grid[idx];
+                gy = s_grid[256 + idx];
+            } else {
+                const uint2 grid_pos = grid_lut[idx];
+                gx = grid_pos.x;
+                gy = grid_pos.y;
+            }
+            r.g[k0 + 0] = iq2_swar_neg(gx, s);
+            r.g[k0 + 1] = iq2_swar_neg(gy, s >> 4);
         }
         r.ls = aux32 >> 27 | 1;
         r.dw = __half2float(bq2->d);
@@ -710,20 +723,26 @@ template<> struct Split<17> : SplitLs2 {   // IQ2_XS
         const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
         const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
         const uint16_t* q2 = (const uint16_t*) &q2_packed;
-        const uint2* grid_lut;
-        if constexpr (STAGE_GRID) grid_lut = (const uint2*) s_grid;
-        else grid_lut = (const uint2*) iq2xs_grid;
+        const uint2* grid_lut = STAGE_GRID ? nullptr : (const uint2*) iq2xs_grid;
         W r;
         r.ls0 = bq2->scales[iqs / 2] & 0x0F;
         r.ls1 = bq2->scales[iqs / 2] >> 4;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const uint2 grid_pos = grid_lut[q2[l0 / 2] & 0x1FF];
-            const uint32_t signs = unpack_ksigns(q2[l0 / 2] >> 9);
-            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-            r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
-            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-            r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
+            const uint32_t idx = q2[l0 / 2] & 0x1FFu;
+            const uint32_t v = (q2[l0 / 2] >> 9) & 0x7Fu;
+            const uint32_t s = v | ((__popc(v) & 1u) << 7);
+            uint32_t gx, gy;
+            if constexpr (STAGE_GRID) {
+                gx = s_grid[idx];
+                gy = s_grid[512 + idx];
+            } else {
+                const uint2 grid_pos = grid_lut[idx];
+                gx = grid_pos.x;
+                gy = grid_pos.y;
+            }
+            r.g[l0 + 0] = iq2_swar_neg(gx, s);
+            r.g[l0 + 1] = iq2_swar_neg(gy, s >> 4);
         }
         r.dw = __half2float(bq2->d);
         return r;
@@ -739,19 +758,25 @@ template<> struct Split<22> : SplitLs2 {   // IQ2_S
         const int qh = bq2->qh[iqs / 2];
         const int signs_packed_32 = get_int_b2(bq2->qs, QK_K / 32 + iqs / 2);
         const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
-        const uint64_t* grid_lut;
-        if constexpr (STAGE_GRID) grid_lut = (const uint64_t*) s_grid;
-        else grid_lut = iq2s_grid;
+        const uint2* grid_lut = STAGE_GRID ? nullptr : (const uint2*) iq2s_grid;
         W r;
         r.ls0 = bq2->scales[iqs / 2] & 0x0F;
         r.ls1 = bq2->scales[iqs / 2] >> 4;
 #pragma unroll
         for (int l0 = 0; l0 < 8; l0 += 2) {
-            const int* grid_pos = (const int*) (grid_lut + (qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)));
-            const int signs0 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x03) << 7) | ((signs_packed_8[l0 / 2] & 0x0C) << 21), 0x00000000);
-            const int signs1 = __vcmpne4(((signs_packed_8[l0 / 2] & 0x30) << 3) | ((signs_packed_8[l0 / 2] & 0xC0) << 17), 0x00000000);
-            r.g[l0 + 0] = __vsub4(grid_pos[0] ^ signs0, signs0);
-            r.g[l0 + 1] = __vsub4(grid_pos[1] ^ signs1, signs1);
+            const uint32_t idx = qs[l0 / 2] | ((qh << (8 - l0)) & 0x300);
+            const uint32_t sb = signs_packed_8[l0 / 2];
+            uint32_t gx, gy;
+            if constexpr (STAGE_GRID) {
+                gx = s_grid[idx];
+                gy = s_grid[1024 + idx];
+            } else {
+                const uint2 grid_pos = grid_lut[idx];
+                gx = grid_pos.x;
+                gy = grid_pos.y;
+            }
+            r.g[l0 + 0] = iq2_swar_neg(gx, sb);
+            r.g[l0 + 1] = iq2_swar_neg(gy, sb >> 4);
         }
         r.dw = __half2float(bq2->d);
         return r;
@@ -1209,26 +1234,31 @@ __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8
     }
 }
 
+template<int N>
+__device__ __forceinline__ void stage_iq2_split(uint32_t* s_buf, const uint64_t* src, int tid, int nthreads) {
+    // Split 64-bit codebook entries into grid_lo[0..N-1] and grid_hi[N..2*N-1] so LDS.32 lookups have zero LDS.64 2-way bank conflicts.
+    const uint2* src2 = (const uint2*) src;
+    for (int i = tid; i < N; i += nthreads) {
+        const uint2 v = src2[i];
+        s_buf[i] = v.x;
+        s_buf[N + i] = v.y;
+    }
+}
+
 template<int TY, bool STAGE_GRID = kStageIqGrid<TY>>
 __device__ __forceinline__ const uint32_t* stage_iq_grid(uint32_t* s_buf, int tid, int nthreads) {
     if constexpr (!STAGE_GRID) {
         return nullptr;
     } else if constexpr (TY == 16) {
-        uint2* dst = (uint2*) s_buf;
-        const uint2* src = (const uint2*) iq2xxs_grid;
-        for (int i = tid; i < 256; i += nthreads) dst[i] = src[i];
+        stage_iq2_split<256>(s_buf, iq2xxs_grid, tid, nthreads);
         __syncthreads();
         return s_buf;
     } else if constexpr (TY == 17) {
-        uint2* dst = (uint2*) s_buf;
-        const uint2* src = (const uint2*) iq2xs_grid;
-        for (int i = tid; i < 512; i += nthreads) dst[i] = src[i];
+        stage_iq2_split<512>(s_buf, iq2xs_grid, tid, nthreads);
         __syncthreads();
         return s_buf;
     } else if constexpr (TY == 22) {
-        uint2* dst = (uint2*) s_buf;
-        const uint2* src = (const uint2*) iq2s_grid;
-        for (int i = tid; i < 1024; i += nthreads) dst[i] = src[i];
+        stage_iq2_split<1024>(s_buf, iq2s_grid, tid, nthreads);
         __syncthreads();
         return s_buf;
     } else if constexpr (TY == 29) {
@@ -1782,9 +1812,8 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                                                               const int32_t* ent_tok,
                                                               const block_q8_1* xq, NativeExpertLayout L,
                                                               block_q8_1* hq) {
-    // renza: IQ2_S keeps uint2 entries; IQ3_XXS and IQ3_S need only the codebook, no sign masks.
     constexpr int kGridN = TG == 22 ? 2048 : TG == 21 ? 512 : TG == 18 ? 256 : 1;
-    STRATA_SHARED_ALIGN16_U32(sgrid, kGridN);
+    __shared__ uint32_t sgrid[kGridN];
     __shared__ float res[LNT][64];
     extern __shared__ __align__(16) int sx_raw[];
     const int g = (int) blockIdx.y;
@@ -1793,7 +1822,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     if (e0 >= e1) return;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     if constexpr (TG == 22) {
-        stage_iq_grid<22>(sgrid, tid, NT);
+        stage_iq2_split<1024>(sgrid, iq2s_grid, tid, 256);
     } else if constexpr (TG == 18) {
         sgrid[tid] = iq3xxs_grid[tid];
     } else if constexpr (TG == 21) {
