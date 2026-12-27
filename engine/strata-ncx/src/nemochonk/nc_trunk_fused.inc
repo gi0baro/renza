@@ -24,8 +24,6 @@ __global__ void __launch_bounds__(256) k_route_down_fused(const float* __restric
         w_row = reinterpret_cast<const uint4*>(row < NG ? Wg + (int64_t)row * H : Wd + (int64_t)(row - NG) * H);
         wv_first = nc_ld_cs_u4(w_row + lane);  // the weights do not depend on the previous kernel: requested before the wait
     }
-    ncpdl::trigger();
-    ncpdl::wait();
     // ---- identical to k_wide_read_rmsnorm_v4 (T = 1) ----
     {
         const float f0 = d_sigmoid(read_param[0]);
@@ -118,8 +116,6 @@ __global__ void __launch_bounds__(256) k_rmsnorm_up_fused(const __nv_bfloat16* _
         w_row = reinterpret_cast<const uint4*>(Wu + (int64_t)row * H);
         wv_first = nc_ld_cs_u4(w_row + lane);
     }
-    ncpdl::trigger();
-    ncpdl::wait();
     // ---- identical to k_rmsnorm_tmpl<__nv_bfloat16> (T = 1, 256 threads) ----
     float sumsq = 0.0f;
     for (int h = tid; h < H; h += 256) {

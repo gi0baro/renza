@@ -2,9 +2,6 @@
 // Ported into Strata (third_party/project-maya/NOTICE.md, LICENSE); changes are in the git history of this file.
 #include "ds4_options.hpp"
 
-#include "ds4_os.hpp"
-#include "strata/platform/io_priority.hpp"
-
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -16,8 +13,6 @@
 namespace strata::ds4 {
 
 void setup_process() {
-    strata::ds4::os::fine_timer();
-    strata::platform::restore_normal_io_priority();   // #4733
 }
 
 std::vector<int> parse_ids(const std::string& s) {
@@ -63,16 +58,11 @@ OptionResult parse_option(int argc, const char* const* argv, int& i, Options& o,
     if (a == "--reserve-mib") return val([&](const char* v) { o.reserve_mib = std::atoll(v); });
     if (a == "--vram-experts") return val([&](const char* v) {
         o.vram_experts = std::atof(v);
-        o.vram_experts_auto = false;
     });
     if (a == "--cpu-threads") return val([&](const char* v) { o.cpu_threads = std::atoi(v); });
     if (a == "--pcie-frac") return val([&](const char* v) { o.pcie_frac = std::atof(v); });
     if (a == "--expert-profile") return val([&](const char* v) { o.profile = v; });
-    if (a == "--profile-readonly") o.profile_readonly = true;   // (read the placement, never write the counts back)
-    else if (a == "--ssd-cache") return val([&](const char* v) { o.ssd_cache_gb = std::atof(v); });
-    else if (a == "--ssd-policy") return val([&](const std::string& v) {
-        o.ssd_policy = v == "lfu" ? 1 : v == "lfulru" ? 2 : 0;
-    });
+    if (a == "--ssd-cache") return val([&](const char* v) { o.ssd_cache_gb = std::atof(v); });
     else if (a == "--eos") return val([&](const char* v) { serve.eos = v; });
     else if (a == "--no-expert-cache") o.expert_cache = false;
     else if (a == "--dspark") return val([&](const std::string& v) {
@@ -117,11 +107,6 @@ OptionResult parse_option(int argc, const char* const* argv, int& i, Options& o,
         o.verbose = true;
         std::fprintf(stderr, "ds4: build %s (%s)\n", DS4_BUILD_ID, STRATA_VERSION);
     }
-    else if (a == "--parallel") return val([&](const char* v) {   // (--serve: conversations at once)
-        o.seqs = std::atoi(v);
-        if (o.seqs < 1 || o.seqs > 8) err = "--parallel takes 1 to 8";
-    });
-    else if (a == "--layer-split") return val([](const char*) {});   // the server's (this engine balances its own split)
     else return OptionResult::unrecognized;
     return OptionResult::parsed;
 }

@@ -24,6 +24,4 @@ inline int prompt_flow_min(const char* env) {
     return v < 1 ? 1 : v;
 }
 
-inline bool prompt_uses_flow(int tokens, int flow_min) { return tokens >= flow_min; }
-
 }  // namespace strata::ds4

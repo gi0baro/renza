@@ -23,26 +23,6 @@ struct NcxImgSig {
     int n_tokens = 0;
 };
 
-static bool ncx_hash_file(const std::string& path, uint64_t& hash_out, uint64_t& bytes_out) {
-    std::FILE* fp = std::fopen(path.c_str(), "rb");
-    if (!fp) return false;
-    uint64_t h = 14695981039346656037ull;
-    uint64_t tot = 0;
-    uint8_t buf[65536];
-    for (;;) {
-        const size_t n = std::fread(buf, 1, sizeof(buf), fp);
-        if (n == 0) break;
-        tot += n;
-        for (size_t i = 0; i < n; ++i) { h ^= buf[i]; h *= 1099511628211ull; }
-    }
-    const bool ok = !std::ferror(fp);
-    std::fclose(fp);
-    if (!ok) return false;
-    hash_out = h;
-    bytes_out = tot;
-    return true;
-}
-
 static bool ncx_imgs_prefix_match(const std::vector<NcxImgSig>& c_imgs, const std::vector<uint64_t>& req_h, const std::vector<uint64_t>& req_b) {
     if (c_imgs.size() > req_h.size()) return false;
     for (size_t i = 0; i < c_imgs.size(); ++i) {
@@ -474,7 +454,7 @@ static std::string ncx_pct_decode(const std::string& s) {
     return o;
 }
 
-static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, NcxVision* vis,
+static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
                          int conv_cache_mib = 0, int conv_cache_slots = 12, int conv_min_tokens = 1024) {
     tmax = ncx::clamp_prefill_tmax(tmax, e.Tmax);
     struct Q {
@@ -514,7 +494,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     std::printf("INFO engine=ncx-serve-0 arch=nemochonk backend=cuda gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d "
                 "expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d conversation_cache_mib=%d conversation_cache_slots=%d\n",
                 VOCAB, tmax, e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots, (int)e.pack.experts.size(), e.tier.full ? (int)e.pack.experts.size() : e.tier.nslots,
-                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, vis ? 1 : 0, prefix_cache ? 1 : 0,
+                (int)e.pack.experts.size(), 0, e.mtp.loaded ? 1 : 0, 0, prefix_cache ? 1 : 0,
                 conv_on ? conv_cache_mib : 0, conv_on ? conv_cache_slots : 0);
     std::printf("READY %d stop hold\n", e.max_ctx);
     std::fflush(stdout);
@@ -725,17 +705,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const bool has_img = !image_paths.empty();
         e.img_active = false;
         std::vector<uint64_t> req_img_h, req_img_b;
-        if (has_img) {
-            if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
-            req_img_h.resize(image_paths.size(), 0);
-            req_img_b.resize(image_paths.size(), 0);
-            for (size_t k = 0; k < image_paths.size(); ++k) {
-                if (!ncx_hash_file(image_paths[k], req_img_h[k], req_img_b[k])) {
-                    req_img_h[k] = 0;
-                    req_img_b[k] = 0;
-                }
-            }
-        }
+        if (has_img) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
         if (prefix_cache) {
             for (auto& c : cks) {
                 const size_t pc = c.toks.size();
@@ -760,56 +730,8 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             }
         }
         const bool use_parked = best_parked && best_parked_ckpt && (!best || best_parked_ckpt->toks.size() > best->toks.size());
-        const NcxCkpt* chosen = use_parked ? best_parked_ckpt : best;
-        const size_t chosen_pc = chosen ? chosen->toks.size() : 0;
         std::vector<NcxImgSig> new_live_imgs;
         bool has_new_img_tokens = false;
-        if (has_img) {
-            // Only encode images that are NOT already inside the matched prefix checkpoint!
-            const size_t img_skip = chosen ? chosen->imgs.size() : 0;
-            if (chosen) new_live_imgs = chosen->imgs;
-            std::vector<uint16_t> all;
-            size_t total_new = 0;
-            bool bad = false;
-            for (size_t k = img_skip; k < image_paths.size(); ++k) {
-                std::vector<float> chw;
-                int ih = 0, iw = 0, gh = 0, gw = 0;
-                std::string verr;
-                std::vector<uint16_t> emb;
-                try {
-                    if (!ncx_load_image_rgb(image_paths[k], 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
-                        std::printf("ERR image_failed %s\n", verr.c_str());
-                        bad = true;
-                        break;
-                    }
-                } catch (const std::bad_alloc&) {
-                    std::printf("ERR image_failed out_of_memory\n");
-                    bad = true;
-                    break;
-                } catch (const std::exception& ex) {
-                    std::printf("ERR image_failed %s\n", ex.what());
-                    bad = true;
-                    break;
-                }
-                const int nt = gh * gw;
-                total_new += (size_t)nt;
-                all.insert(all.end(), emb.begin(), emb.end());
-                new_live_imgs.push_back(NcxImgSig{req_img_h[k], req_img_b[k], nt});
-            }
-            if (bad) { std::fflush(stdout); continue; }
-            size_t n10_tail = 0;
-            for (size_t i = chosen_pc; i < ids.size(); ++i) n10_tail += (ids[i] == 10);
-            if (n10_tail != total_new) {
-                std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10_tail, total_new);
-                std::fflush(stdout);
-                continue;
-            }
-            e.img_emb.swap(all);
-            e.img_count = total_new;
-            e.img_next = 0;
-            has_new_img_tokens = (total_new > 0);
-            e.img_active = has_new_img_tokens;
-        }
         const double t0 = now_s();
         bool mtp_live = e.mtp.loaded && g_serve_spec && !has_new_img_tokens;  // the MTP cells are kept in step through this request
         bool have_prev = false;

@@ -256,7 +256,7 @@ __device__ __forceinline__ void chunk_store(float (&v)[4], const float (&s)[4], 
 // with a __syncthreads (out complete).
 constexpr int kTok = 8;   // activations a block takes at once (the MMA's n)
 
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define EXL3_TC 1
 #endif
 
@@ -325,7 +325,7 @@ constexpr int kMinBlocksX = K <= 4 ? 4 : 2;
 template <int K>
 constexpr int kMinBlocksX = 2;
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 1000
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 template <int K>
 constexpr int kMinBlocksMv = K <= 4 ? 2 : 3;
 #else
@@ -1334,8 +1334,6 @@ bool supported(const Mat& m) {
            m.n % 128 == 0 && m.K >= 1 && m.K <= 8 && m.cb >= 0 && m.cb <= 2;
 }
 
-void set_skip(const int* flag) { g_skip = flag; }
-
 int mv_splits(const Mat& m) {
     if (!supported(m)) return 0;
     int S = 1, kr = 0;
@@ -1563,13 +1561,6 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
     strata_ds4_launch(win_combine_kernel, dim3((unsigned) (a.n_embd / kCols), (unsigned) a.T), kCols, 0, s, w);
     launch_check("win_experts");
     return true;
-}
-
-bool mma_supported() {
-    int dev = 0, major = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    return major >= 8;
 }
 
 void set_gate_up(const SetArgs& sa, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,

@@ -45,29 +45,19 @@ Caps probe() {
     const bool osxsave = (ecx1 >> 27) & 1;
     const unsigned long long xcr0 = osxsave ? xgetbv0() : 0;
     const bool ymm = (xcr0 & 6) == 6;
-    const bool zmm = ymm && (xcr0 & 0xE0) == 0xE0;
     c.avx = ymm && ((ecx1 >> 28) & 1);
     const bool fma = (ecx1 >> 12) & 1, f16c = (ecx1 >> 29) & 1;
     if (maxleaf >= 7) {
         cpuid(7, 0, r);
-        const unsigned ebx = r[1], ecx = r[2];
+        const unsigned ebx = r[1];
         c.avx2 = c.avx && fma && f16c && ((ebx >> 5) & 1);
         c.bmi2 = (ebx >> 8) & 1;
-        c.avx512 = zmm && ((ebx >> 16) & 1) && ((ebx >> 17) & 1) && ((ebx >> 30) & 1) && ((ebx >> 31) & 1);   // F, DQ, BW, VL
-        c.avx512_vnni = c.avx512 && ((ecx >> 11) & 1);
         cpuid(7, 1, r);
         c.avx_vnni = c.avx2 && ((r[0] >> 4) & 1);
     }
     const int cap = isa_cap();
-    if (cap < 3) c.avx512 = c.avx512_vnni = false;
     if (cap < 2) c.avx2 = c.avx_vnni = c.bmi2 = false;
     if (cap < 1) c.avx = false;
-#elif defined(STRATA_QUANT_ARM64)
-    c.neon = true;
-    const unsigned long hw = getauxval(AT_HWCAP);
-    c.dotprod = (hw >> 20) & 1;   // HWCAP_ASIMDDP
-    const unsigned long hw2 = getauxval(AT_HWCAP2);
-    c.i8mm = (hw2 >> 13) & 1;     // HWCAP2_I8MM
 #endif
     return c;
 }
@@ -81,16 +71,13 @@ const Caps& caps() noexcept {
 
 Isa best_isa() noexcept {
     const Caps& c = caps();
-    if (c.avx512 && c.avx512_vnni) return Isa::Avx512;
     if (c.avx2) return Isa::Avx2;
     if (c.avx) return Isa::Avx1;
-    if (c.neon && c.dotprod) return Isa::Neon;   // the tier is ggml-cpu's dotprod flavour (the i8mm two-row code is not in it)
     return Isa::Scalar;
 }
 
 Arith default_arith() noexcept {
     const Caps& c = caps();
-    if (c.neon) return c.dotprod ? Arith::Neon : Arith::Generic;
     if (c.avx2) return Arith::Avx2;
     if (c.avx) return Arith::Avx;
     return Arith::Generic;
@@ -100,10 +87,8 @@ bool isa_ok(Isa i) noexcept {
     const Caps& c = caps();
     switch (i) {
         case Isa::Scalar: return true;
-        case Isa::Neon: return c.neon && c.dotprod;
         case Isa::Avx1: return c.avx;
         case Isa::Avx2: return c.avx2;
-        case Isa::Avx512: return c.avx512 && c.avx512_vnni;
     }
     return false;
 }
@@ -111,10 +96,8 @@ bool isa_ok(Isa i) noexcept {
 const char* isa_name(Isa i) noexcept {
     switch (i) {
         case Isa::Scalar: return "scalar";
-        case Isa::Neon: return "neon";
         case Isa::Avx1: return "avx";
         case Isa::Avx2: return "avx2";
-        case Isa::Avx512: return "avx512";
     }
     return "?";
 }
@@ -124,7 +107,6 @@ const char* arith_name(Arith a) noexcept {
         case Arith::Generic: return "generic";
         case Arith::Avx: return "avx";
         case Arith::Avx2: return "avx2";
-        case Arith::Neon: return "neon";
     }
     return "?";
 }

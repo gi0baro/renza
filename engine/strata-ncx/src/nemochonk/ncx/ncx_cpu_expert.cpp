@@ -155,12 +155,6 @@ bool cpu_has(const char* what) {
     if (!std::strcmp(what, "avx1"))
         return __builtin_cpu_supports("avx") && __builtin_cpu_supports("sse4.2") && __builtin_cpu_supports("ssse3");
     if (!std::strcmp(what, "avx2")) return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
-    if (!std::strcmp(what, "avx512"))
-        return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl") &&
-               __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("avx2") &&
-               __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
-    if (!std::strcmp(what, "avx512vnni"))
-        return cpu_has("avx512") && __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512vbmi");
     return false;
 }
 }  // namespace
@@ -355,7 +349,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     if (const char* s = std::getenv("NCX_CPU_ITEMS")) I.items_per_thread = std::max(1, std::atoi(s));
     const char* force = std::getenv("NCX_CPU_ISA");
     if (!(force && force_isa(force))) {
-        if (!force_isa("avx512") && !force_isa("avx2") && !force_isa("avx1")) force_isa("scalar");
+        if (!force_isa("avx2") && !force_isa("avx1")) force_isa("scalar");
     }
     if (const char* s = std::getenv("NCX_CPU_INT8")) set_int8(std::atoi(s) != 0);
     if (const char* s = std::getenv("NCX_CPU_GROUP")) I.group = std::atoi(s) != 0;
@@ -380,9 +374,6 @@ bool NcxCpuExpertPool::force_isa(const char* name) {
     if (!std::strcmp(name, "avx2") && cpu_has("avx2")) {
         I.dot = rows_dot_avx2; I.dotm = rows_dot_m_avx2; I.post = post128_avx2; I.isa_name = "avx2"; I.use_q = false; return true;
     }
-    if (!std::strcmp(name, "avx512") && cpu_has("avx512")) {
-        I.dot = rows_dot_avx512; I.dotm = rows_dot_m_avx512; I.post = post128_avx512; I.isa_name = "avx512"; return true;
-    }
     if ((!std::strcmp(name, "avx1") || !std::strcmp(name, "avx")) && cpu_has("avx1")) {
         I.dot = rows_dot_avx1; I.dotm = rows_dot_m_avx1; I.post = post128_avx1; I.isa_name = "avx1"; I.use_q = false; return true;
     }
@@ -392,11 +383,7 @@ bool NcxCpuExpertPool::force_isa(const char* name) {
 bool NcxCpuExpertPool::set_int8(bool on) {
     Impl& I = *p_;
     I.use_q = false;
-    if (on && I.dot == rows_dot_avx512 && cpu_has("avx512vnni")) {
-        I.qdot = rows_dot_q_avx512vnni;
-        for (int p = 0; p < 64; ++p) I.s3perm[p] = (uint8_t)s3_perm_elem(p);
-        I.use_q = true;
-    } else if (on && I.dot == rows_dot_avx2) {
+    if (on && I.dot == rows_dot_avx2) {
         I.qdot = rows_dot_q_avx2;
         for (int p = 0; p < 64; ++p) I.s3perm[p] = (uint8_t)s3_perm_elem_avx2(p);
         I.use_q = true;
@@ -404,8 +391,6 @@ bool NcxCpuExpertPool::set_int8(bool on) {
     (void)on;
     return I.use_q;
 }
-bool NcxCpuExpertPool::int8() const { return p_->use_q; }
-void NcxCpuExpertPool::set_grouping(bool on) { p_->group = on; }
 
 void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     Impl& I = *p_;

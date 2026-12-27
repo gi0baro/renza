@@ -73,8 +73,6 @@ __device__ __forceinline__ void store8_h(__half* dst, const float (&w)[8]) {
     *reinterpret_cast<uint4*>(dst) = u;
 }
 
-// Keep the kernel symbols for sm_61-only links, but compile WMMA only where it exists.
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
 using namespace nvcuda;
 // one k16 step of the block tile: warp `wn` owns weight rows 16*wn .. +15 and both 16-pair tiles
 __device__ __forceinline__ void mma_tile(const __half* sA, const __half* sB, int wn, wmma::fragment<wmma::accumulator, 16, 16, 16, float> (&acc)[2]) {
@@ -110,16 +108,12 @@ __device__ __forceinline__ void write_out(float* sC, wmma::fragment<wmma::accumu
         }
     }
 }
-#endif
 }  // namespace oldtc
 
 // W1: h[p][r] = dot(row r of w1 (4096 x 768), x_p); grid (4096 / 64, work items), 128 threads, dynamic smem oldtc::SMEM_TOTAL
 __global__ void __launch_bounds__(128) k_expert_w1_h(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
                                                      const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
                                                      const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10, float* __restrict__ h) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-    return;
-#else
     using namespace oldtc;
     constexpr int ROWS = 4096, COLS = 768;
     const int it = blockIdx.y;
@@ -180,16 +174,12 @@ __global__ void __launch_bounds__(128) k_expert_w1_h(const ExpDesc* __restrict__
     }
     __syncthreads();
     write_out(reinterpret_cast<float*>(sB), acc, warp, cnt, order, s0, h, ROWS, rowblk);
-#endif
 }
 
 // W2: y[p][r] = dot(row r of w2 (768 x 4096), a_p), a from k_expert_act (FP32); grid (768 / 64, work items), 128 threads
 __global__ void __launch_bounds__(128) k_expert_w2_h(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
                                                      const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
                                                      const float* __restrict__ abuf, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-    return;
-#else
     using namespace oldtc;
     constexpr int ROWS = 768, COLS = 4096;
     const int it = blockIdx.y;
@@ -243,7 +233,6 @@ __global__ void __launch_bounds__(128) k_expert_w2_h(const ExpDesc* __restrict__
     }
     __syncthreads();
     write_out(reinterpret_cast<float*>(sB), acc, warp, cnt, order, s0, y, ROWS, rowblk);
-#endif
 }
 
 struct GroupedScratchH {
@@ -257,14 +246,11 @@ static int g_grouped_h_on = 0;  // arch table grouped_f16 / NCX_GROUPED_F16
 // true when the FP16 grouped path ran (same preconditions as launch_expert_pairs_grouped)
 static bool launch_expert_pairs_grouped_h(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale, const uint8_t* e8p,
                                           ExpertScratch& sc, cudaStream_t st) {
-    if (g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0 || sc.a == nullptr) return false;
+    if (g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || sc.a == nullptr) return false;
     static GroupedScratchH scratch[16];
     static bool attrs[16] = {};
     const int dev = grouped_device();
-    const int dev_sm = grouped_device_sm(dev);
-    const bool peer_oldtc = g_grouped_on && !g_grouped_h_on && dev_sm >= 70 && dev_sm < 80;
-    if (!(g_grouped_h_on || peer_oldtc)) return false;
-    if (dev_sm < 70) return false;
+    if (!(g_grouped_h_on)) return false;
     auto& g_gsh = scratch[dev];
     bool& g_grouped_h_attr = attrs[dev];
     if (!g_grouped_h_attr) {
@@ -289,13 +275,6 @@ static bool launch_expert_pairs_grouped_h(const ExpDesc* tab, const int* d_ids, 
         cudaFuncSetAttribute(k_expert_w1_h, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)oldtc::SMEM_TOTAL);
         cudaFuncSetAttribute(k_expert_w2_h, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)oldtc::SMEM_TOTAL);
         g_grouped_h_attr = true;
-    }
-    if (peer_oldtc) {
-        static bool said_peer[16] = {};
-        if (!said_peer[dev]) {
-            said_peer[dev] = true;
-            std::fprintf(stderr, "[ncx] grouped prefill experts active on GPU%d (FP16 wmma, sm_%d)\n", dev, dev_sm);
-        }
     }
     const int* wl_e = g_gsh.wl;
     const int* wl_s = g_gsh.wl + g_gsh.cap2;

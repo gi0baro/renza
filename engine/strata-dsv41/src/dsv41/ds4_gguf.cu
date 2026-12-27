@@ -446,15 +446,6 @@ __device__ __forceinline__ int mx_dot(const uint4& q, const int4& xa, const int4
     sum = __dp4a(v.y, xb.w, sum);
     return sum;
 }
-// the warp copies the blocks [b0, b0 + nbk) of a row (BB bytes each; the row 4-byte aligned, nbk BB % 4 == 0) into its
-// stage in 4-byte words; every lane calls it
-template <int BB>
-__device__ __forceinline__ void stage_chunk(const uint8_t* row, int b0, int nbk, uint32_t* st) {
-    const uint32_t* src = (const uint32_t*) (row + (size_t) b0 * BB);
-    __syncwarp();   // (the lanes are done with the chunk before)
-    for (int i = threadIdx.x & 31; i < nbk * BB / 4; i += 32) st[i] = src[i];
-    __syncwarp();
-}
 // a row's next chunk of 32 blocks (BB bytes each) in the lanes' registers, then into the warp's stage
 template <int BB>
 struct Fetch {
@@ -1243,7 +1234,6 @@ __global__ void __launch_bounds__(kThreads) mx_set_kernel(const SetK a) {
 constexpr int kLdT = 40;   // halves a tile row (32 + 8: WMMA wants a multiple of 8; the pad spreads the banks)
 template <bool GATE_UP>
 __global__ void __launch_bounds__(kThreads) mx_set_tc_kernel(const SetK a) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     namespace wm = nvcuda::wmma;
     struct Tiles {
         __half x[BM][kLdT], wg[BN][kLdT], wu[GATE_UP ? BN : 1][kLdT];
@@ -1331,21 +1321,16 @@ __global__ void __launch_bounds__(kThreads) mx_set_tc_kernel(const SetK a) {
         if (GATE_UP) a.h[lr * a.ldo + c0 + c] = __float2half_rn(swiglu(O.g[r][c], O.u[r][c], a.limit));
         else a.y[lr * a.ldo + c0 + c] = O.g[r][c];
     }
-#else
-    (void) a;
-#endif
 }
-bool tc_ok() {   // sm_70 and later (WMMA F16) / AMD gfx11, gfx12 (wave32 WMMA); STRATA_DS4_NO_TC=1 keeps the F32 kernel
+bool tc_ok() {   // STRATA_DS4_NO_TC=1 keeps the F32 kernel
     static std::atomic<int> state[16];
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 16) return false;
     int v = state[dev].load(std::memory_order_relaxed);
     if (v == 0) {
-        int major = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         const char* env = std::getenv("STRATA_DS4_NO_TC");
-        v = (major >= 7 && !(env != nullptr && env[0] == '1')) ? 1 : 2;
+        v = (!(env != nullptr && env[0] == '1')) ? 1 : 2;
         state[dev].store(v, std::memory_order_relaxed);
     }
     return v == 1;

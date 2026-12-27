@@ -8,11 +8,9 @@
 #include <vector>
 
 #include <immintrin.h>
-#define DS4_Q10_HAS_AVX2_TU 1
 
 namespace strata::ds4::gguf {
 
-#if defined(DS4_Q10_HAS_AVX2_TU)
 namespace {
 
 inline float fp16_to_f32_avx2(uint16_t h) noexcept {
@@ -784,43 +782,5 @@ void q10_rows_avx2_impl(const uint8_t* w, size_t rb, int n,
     }
 }
 
-#else
-
-void q10_prepare_act_lut_avx2(const void* act_q8_0, int n, void* lut_dst) noexcept {
-    std::memcpy(lut_dst, act_q8_0, static_cast<size_t>(n / kQ80BlockElems) * kQ80BlockBytes);
-}
-
-float q10_dot_q8_0_avx2(const uint8_t* w_row, const uint8_t* act_q8_0, int n) noexcept {
-    return q10_dot_q8_0_scalar(w_row, act_q8_0, n);
-}
-
-void q10_rows_lut_avx2_impl(const uint8_t* w, size_t rb, int n,
-                            const void* const* luts, int nt, float* const* out, int r0, int r1) noexcept {
-    q10_rows_tier(Q10CpuTier::Scalar, w, rb, n, luts, nt, out, r0, r1);
-}
-
-void q10_rows_avx2_impl(const uint8_t* w, size_t rb, int n,
-                        const void* const* acts_q8_0, int nt, float* const* out, int r0, int r1) noexcept {
-    q10_rows_tier(Q10CpuTier::Scalar, w, rb, n, acts_q8_0, nt, out, r0, r1);
-}
-
-void q10_gate_up_lut_avx2_impl(const uint8_t* gate, const uint8_t* up, size_t rb, int n,
-                               const void* const* luts, int nt, float* const* ff, int r0, int r1, float limit) noexcept {
-    for (int r = r0; r < r1; ++r) {
-        const uint8_t* g_row = gate + static_cast<size_t>(r) * rb;
-        const uint8_t* u_row = up + static_cast<size_t>(r) * rb;
-        for (int t = 0; t < nt; ++t) {
-            float g = q10_dot_q8_0_scalar(g_row, static_cast<const uint8_t*>(luts[t]), n);
-            float u = q10_dot_q8_0_scalar(u_row, static_cast<const uint8_t*>(luts[t]), n);
-            if (limit > 0.0f) {
-                g = g < limit ? g : limit;
-                u = u < -limit ? -limit : (u > limit ? limit : u);
-            }
-            ff[t][r] = g / (1.0f + std::exp(-g)) * u;
-        }
-    }
-}
-
-#endif
 
 }  // namespace strata::ds4::gguf

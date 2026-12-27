@@ -70,7 +70,6 @@ struct SuffixDrafter {
         for (int i = 0; i < order; ++i) h = mix(h ^ (uint32_t)p[i]) + (uint64_t)i;
         return h;
     }
-    uint64_t key(const int* p) const { return key_n(p, n); }
     void reset(const std::vector<int>& prompt, int look_min) {
         n = std::max(2, look_min);
         prompt_idx.clear();

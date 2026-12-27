@@ -51,7 +51,6 @@ struct ArchInfo {
     int dev = 0, sm = 0, sm_count = 0;
     size_t l2_bytes = 0, vram_bytes = 0;
     std::string name;
-    bool integrated = false;
     ArchClass cls = ArchClass::UNKNOWN;
 };
 
@@ -91,13 +90,10 @@ struct ArchConfig {
     // --- misc ---
     int grouped_dp4a = 0;          // CUDA sm_61+, grouped routed-expert prefill with DP4A X8 (1) or X16 (2); Pascal default = 2, NCX_GROUPED_DP4A=0|1|2
     bool pp_dp4a = false;          // CUDA sm_61+, DP4A S8_K trunk prefill GEMM (ncx_pp_trunk_dp4a.cuh); Pascal default = true, NCX_PP_DP4A=0|1
-    bool bf16_f32 = false;         // CUDA pre-Volta (sm < 70), reuse d_wscratch for FP32 cuBLAS on BF16 prefill linears; Pascal default = true, NCX_BF16_F32=0|1
     int grouped_i8 = 0;            // sp-pp: INT8 mma.sync m16n8k32 grouped prefill experts (ncx_expert_grouped_i8.inc): 0 = TF32 grouped, 1 = int8 activation plane, 2 = two planes; sm_80+ only
     int pp_x16 = 1;                // sp-pp-trunk: 1 = two int8 planes (X16), 0 = one int8 plane (X8, +6-8% PP, golden-clean on sm_80/86/89/120); NCX_PP_X16 overrides
     bool grouped_f16 = false;      // sp-pp-old: FP16 wmma grouped prefill of the routed experts (ncx_oldtc_experts.cuh), Turing / Volta (no TF32 there); NCX_GROUPED_F16=0|1
     bool gdp_wy = true;            // chunked WY prefill of the gated delta product (hipBLAS strided sgemm + small kernels) for chunks >= 32 tokens; off = the per-token recurrence kernel (NCX_NO_WY=1 / NCX_WY=0|1)
-    bool wmma_gemm = false;        // AMD: native Wave32 INT8 WMMA (gfx11/gfx12) or zero-spill fdot2 (gfx103x) trunk GEMM; NCX_WMMA_GEMM overrides
-    bool hip_lds_tb = false;       // AMD: LDS-staged TB=8 multi-token decode trunk GEMV (gfx12 win, gfx11 off); NCX_HIP_LDS_TB overrides
     bool direct_pin = false;       // AMD: zero-sync direct-mapped pinned RAM + hipGraph capture when 100% of experts fit in VRAM+pinned RAM; NCX_DIRECT_PIN overrides
     bool grouped_prefill = false;  // tensor-core prefill of the routed experts grouped by expert (ncx_expert_grouped.inc); off until measured on the class
     bool bw_experts = false;       // sp-pp-bw: sm_120 block-scaled MXFP4 MMA (kind::mxf8f6f4) for the MXFP4 experts of the grouped prefill path; NCX_BW=1/0 overrides
@@ -108,18 +104,8 @@ struct ArchConfig {
     const char* source = "";    // which card measured the numbers (or what they were copied from)
 };
 
-inline ArchClass classify_arch(int sm, int sm_count, bool integrated) {
-    if (sm == 121) return ArchClass::GB10;
-    if (sm >= 100 && sm < 121) return (sm_count >= 160 ? ArchClass::BW_BIG : ArchClass::BW_SMALL);  // sm_120 reports 120
-    if (sm == 120) return sm_count >= 160 ? ArchClass::BW_BIG : ArchClass::BW_SMALL;
-    if (sm == 90) return ArchClass::HOPPER;
-    if (sm == 89) return ArchClass::ADA;
-    if (sm == 86 || sm == 87 || sm == 80) return ArchClass::AMPERE;
-    if (sm == 75) return ArchClass::TURING;
-    if (sm == 70 || sm == 72) return ArchClass::VOLTA;
-    if (sm == 60) return ArchClass::PASCAL_SM60;
-    if (sm == 61 || sm == 62) return ArchClass::PASCAL;
-    (void)integrated;
+inline ArchClass classify_arch(int sm) {
+    if (sm == 86) return ArchClass::AMPERE;
     return ArchClass::UNKNOWN;
 }
 
@@ -132,8 +118,7 @@ inline bool detect_arch(int dev, ArchInfo& a) {
     a.l2_bytes = (size_t)p.l2CacheSize;
     a.vram_bytes = p.totalGlobalMem;
     a.name = p.name;
-    a.integrated = p.integrated != 0;
-    a.cls = classify_arch(a.sm, a.sm_count, a.integrated);
+    a.cls = classify_arch(a.sm);
     if (const char* f = std::getenv("NCX_ARCH_CLASS")) {  // force a class (testing a table entry on another card)
         const struct { const char* n; ArchClass c; } m[] = {{"bw-big", ArchClass::BW_BIG}, {"bw-small", ArchClass::BW_SMALL}, {"ada", ArchClass::ADA},
                                                             {"ampere", ArchClass::AMPERE}, {"hopper", ArchClass::HOPPER}, {"gb10", ArchClass::GB10},
@@ -287,7 +272,6 @@ inline ArchConfig arch_table(ArchClass c) {
             k.w1_rows_per_warp = 2; k.default_tmax = 1024; k.expert_int8 = true; k.measured = true;
             k.pp_dp4a = true;
             k.grouped_dp4a = 2;
-            k.bf16_f32 = true;
             k.source = "Tesla P40 24 GB / GTX 1080 Ti (sm_61): Pascal 4x DP4A prefill stack (pp_dp4a + grouped_dp4a X16 + bf16_f32), W1R=2, int8 decode experts";
             break;
         case ArchClass::PASCAL_SM60:
@@ -295,7 +279,6 @@ inline ArchConfig arch_table(ArchClass c) {
             k.w1_rows_per_warp = 2; k.default_tmax = 1024;
             k.expert_int8 = false; k.expert_i8 = 0; k.trunk_dp = false;
             k.pp_dp4a = false; k.grouped_dp4a = 0;
-            k.bf16_f32 = true;
             k.measured = true;
             k.source = "Tesla P100 (sm_60, no DP4A): FP32 cuBLAS prefill + float expert path, W1R=2";
             break;
@@ -304,10 +287,8 @@ inline ArchConfig arch_table(ArchClass c) {
             k.gdp_wy = false;          // per-token recurrence beats hipBLAS WY on gfx12
             k.trunk_dp = true;
             k.expert_i8 = 1;           // R9700 A/B: 1-plane int8 dp4a beats 2-plane (spec2 104.4 vs 101.4, golden 96.47% vs ref)
-            k.wmma_gemm = true;        // native Wave32 INT8 WMMA 128x128x64 (kLdsStride=72, kGrpM=8, s_setprio) for S8_K & S4_K
             k.grouped_prefill = true;
             k.grouped_i8 = 1;          // native Wave32 INT8 WMMA grouped prefill (Compact 4K PP 343 -> 1323 tok/s, Ultra 430 -> 956 tok/s)
-            k.hip_lds_tb = true;       // R9700 A/B: LDS-staged TB=8 multi-token decode wins on gfx12 (spec2 101.4 vs 99.5, T4 19.38 vs 20.15 ms)
             k.default_tmax = 1024;     // R9700 32 GB: tmax 1024 + borrowed pp-pool 4096 reclaims ~1.8 GiB VRAM for hot experts while keeping 4096-tok prefill
             k.spec_mtp = true;         // Fast Partial-MTP (Hot-64, 2b proxy, depth 1-3): Compact 70.7 -> 104.4, Ultra 54.0 -> 79.5 (4/4 identical)
             k.spec_gate = 0.0;
@@ -323,10 +304,8 @@ inline ArchConfig arch_table(ArchClass c) {
             k.gdp_wy = false;
             k.trunk_dp = true;
             k.expert_i8 = 1;           // RX 7900 XT A/B: 1-plane int8 dp4a beats 2-plane (789.5/61.6 vs 778.9/61.2, golden 97.02% vs ref)
-            k.wmma_gemm = true;        // native Wave32 INT8 WMMA 128x128x64 (kLdsStride=80, kGrpM=8) for S8_K & S4_K
             k.grouped_prefill = true;
             k.grouped_i8 = 1;          // native Wave32 INT8 WMMA bucketed grouped prefill (Compact 4K PP 577 -> 1042 tok/s w/ PP chunk 4096)
-            k.hip_lds_tb = false;      // gfx11 A/B: non-LDS path faster than LDS TB=8 on RDNA3
             k.default_tmax = 1024;     // RX 7900 XT 20 GB A/B: tmax 1024 + borrowed PP chunk 4096 -> 1042 PP & 63.4 decode
             k.spec_mtp = true;         // Fast Partial-MTP w/ hipGraph: Compact 49.1 -> 63.3 tok/s (x1.29, 4/4 identical, draft -17%)
             k.spec_gate = 0.0;
@@ -341,10 +320,8 @@ inline ArchConfig arch_table(ArchClass c) {
             k.gdp_wy = false;
             k.trunk_dp = true;
             k.expert_i8 = 1;           // Strix Halo A/B: 1-plane int8 dp4a wins (spec2 43.2 vs 41.4, golden 96.72% vs ref)
-            k.wmma_gemm = true;        // native Wave32 INT8 WMMA trunk GEMM (Ultra 4K PP 494 -> 1079 tok/s)
             k.grouped_prefill = true;
             k.grouped_i8 = 1;          // native Wave32 INT8 WMMA bucketed grouped prefill (Compact 4K PP 561 -> 917 tok/s)
-            k.hip_lds_tb = false;      // Strix Halo A/B: LDS TB=8 regressed 43.2 -> 41.4 tok/s (T2 35.1 vs 33.0 ms)
             k.default_tmax = 4096;     // Strix Halo UMA FULL mode: tmax 4096 maximizes prefill with zero pool penalty
             k.spec_mtp = true;         // Fast Partial-MTP + dedup verify: Compact 33.9 -> 43.1, Ultra 31.7 -> 43.2 tok/s (4/4 identical)
             k.spec_gate = 0.0;
@@ -361,10 +338,8 @@ inline ArchConfig arch_table(ArchClass c) {
             // gfx1030/1031/1032: no WMMA and no sudot4; uses v_dot4_i32_i8 (sdot4) + zero-spill v_dot2_f32_f16 (fdot2) GEMM & grouped prefill.
             k.trunk_dp = true;
             k.expert_i8 = 2;           // RX 6700 XT A/B: 2-plane sdot4 beats 1-plane (20.73 vs 20.25 tok/s, golden 97.28% vs ref)
-            k.wmma_gemm = true;        // selects zero-spill RDNA2 fdot2 64x64x32 double-buffered LDS GEMM
             k.grouped_prefill = true;  // selects zero-spill RDNA2 fdot2 64x16 grouped prefill (4K PP 152 -> 318 tok/s w/ pp4096)
             k.grouped_i8 = 0;          // RDNA2 has no INT8 WMMA
-            k.hip_lds_tb = false;
             k.default_tmax = 1024;     // RDNA2 12 GB A/B: tmax 1024 + borrowed pp-pool 4096 -> 318 PP / 22.3 decode (+55% PP vs tmax 2048)
             k.cpu_on_pool_frac = 0.40; // RDNA2 12 GB pool (<40% experts): CPU misses lift decode 12.8 -> 22.3 tok/s (+75%)
             k.shortcut_overlap = false;
@@ -441,15 +416,12 @@ inline void arch_apply_env(ArchConfig& k) {
     if (const char* v = std::getenv("NCX_GROUPED_F16")) k.grouped_f16 = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_BW")) k.bw_experts = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_WY")) k.gdp_wy = std::atoi(v) != 0;
-    if (const char* v = std::getenv("NCX_WMMA_GEMM")) k.wmma_gemm = std::atoi(v) != 0;
-    if (const char* v = std::getenv("NCX_HIP_LDS_TB")) k.hip_lds_tb = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_DIRECT_PIN")) k.direct_pin = std::atoi(v) != 0;
     if (std::getenv("NCX_NO_GROUPED")) k.grouped_prefill = false;
     if (const char* v = std::getenv("NCX_GROUPED")) k.grouped_prefill = std::atoi(v) != 0;
     if (const char* v = std::getenv("NCX_GROUPED_DP4A"))
         k.grouped_dp4a = !std::strcmp(v, "1") ? 1 : !std::strcmp(v, "2") ? 2 : 0;
     if (const char* v = std::getenv("NCX_PP_DP4A")) k.pp_dp4a = std::atoi(v) != 0;
-    if (const char* v = std::getenv("NCX_BF16_F32")) k.bf16_f32 = std::atoi(v) != 0;
     k.grouped_i8 = env_int("NCX_GROUPED_I8", k.grouped_i8);
     if (k.w1_rows_per_warp != 1 && k.w1_rows_per_warp != 2 && k.w1_rows_per_warp != 4) k.w1_rows_per_warp = 4;
     if (k.w2_passes != 1 && k.w2_passes != 2 && k.w2_passes != 4) k.w2_passes = 4;
@@ -459,7 +431,7 @@ inline void arch_print(const ArchInfo& a, const ArchConfig& k) {
     std::fprintf(stderr,
                  "[ncx] ARCH %s: sm_%d, %d SMs, L2 %.0f MiB, VRAM %.1f GiB (%s) -> class %s, table: %s%s | w1 rows/warp %d, w2 passes %d, graphs %s (T<=%d), "
                  "scratch 1/%d [%d..%d] slots, reserve %.3f GiB, drafting default %s, tmax %d, experts %s\n",
-                 a.name.c_str(), a.sm, a.sm_count, a.l2_bytes / 1048576.0, a.vram_bytes / 1073741824.0, a.integrated ? "UMA" : "discrete", arch_class_name(a.cls),
+                 a.name.c_str(), a.sm, a.sm_count, a.l2_bytes / 1048576.0, a.vram_bytes / 1073741824.0, "discrete", arch_class_name(a.cls),
                  k.source, k.measured ? "" : " [UNMEASURED COPY]", k.w1_rows_per_warp, k.w2_passes, k.graphs ? "on" : "off", k.graph_max_t, k.scratch_div,
                  k.scratch_min, k.scratch_max, k.reserve_gib, (k.drafting_default_on || k.spec_mtp) ? "on" : "off", k.default_tmax,
                  k.expert_i8 >= 2 ? "int8 dp4a, 16-bit activations" : (k.expert_i8 == 1 ? "int8 dp4a, int8 activations" : (k.expert_int8 ? "int8 (nc-cuda path)" : "float")));

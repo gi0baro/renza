@@ -5,7 +5,6 @@
 //   maya-ds4 --pack <model>/maya-ds4 --ids 0,128803,... --n 16          greedy tokens after the ids
 //   maya-ds4 --pack ... --ids ... --dump-logits out.f32                every position's logits (the oracle's check)
 
-#include "ds4_launch.h"   // ds4_dbg
 #include "ds4_options.hpp"
 #include "ds4_round.hpp"
 
@@ -48,9 +47,9 @@ void usage() {
     std::fprintf(stderr,
                  "renza-dsv41-engine (--model FILE.gguf|DIR [--engram PATH] [--engram-meta PATH] [--dspark FILE.gguf|on|off|none|auto] [--mmproj FILE.gguf] | --pack <dir>)\n"
                  "           [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
-                 "           [--vram-experts F] [--cpu-threads N] [--pcie-frac F] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
+                 "           [--vram-experts F] [--cpu-threads N] [--pcie-frac F] [--expert-profile FILE|none] [--ssd-cache GB] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark-gguf FILE.gguf] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
-                 "           [--vision on|off] [--vision-mode auto|cpu|gpu] [--vision-resident] [--vision-lazy] [--mmap-experts on|off|auto] [--parallel N]\n"
+                 "           [--vision on|off] [--vision-mode auto|cpu|gpu] [--vision-resident] [--vision-lazy] [--mmap-experts on|off|auto]\n"
                  "           [--suffix-lookahead on|off] [--dspark-depth N] [--temperature F] [--seed N] [--window N]\n"
                  "           --ids I,J,...|@FILE [--images FILE] [--n N] [--dump-logits FILE]\n");
 }
@@ -250,14 +249,6 @@ int main(int argc, char** argv) {
             }
             std::printf("%d,", tok);
             std::fflush(stdout);
-            if (ds4_dbg("DS4_PROGRESS") && out.size() % 200 == 0) {   // (sustained-run time series)
-                static double tp = now_ms();
-                static size_t np = 0;
-                const double tn = now_ms();
-                std::fprintf(stderr, "progress %zu tokens: %.2f tok/s over the last %zu\n", out.size(), 1000.0 * (double) (out.size() - np) / (tn - tp), out.size() - np);
-                tp = tn;
-                np = out.size();
-            }
             if ((tok == 1 && std::getenv("DS4_NO_EOS") == nullptr) || (int) out.size() >= n) break;   // (DS4_NO_EOS: decode n tokens whatever)
             if (got.empty()) {
                 int off = 0, acc = 0;
@@ -329,20 +320,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "decode left out %.1f experts a token not in RAM (%.1f%% of the routed)\n",
                      (double) (s.skipped - s0.skipped) / nt,
                      100.0 * (double) (s.skipped - s0.skipped) / std::max<double>(1.0, (double) (s.experts - s0.experts)));
-    if (s.store_slots_max > 0) {   // --ssd-cache
-        const double h = (double) (s.store_hits - s0.store_hits), m = (double) (s.store_misses - s0.store_misses);
-        std::fprintf(stderr,
-                     "store: %.1f%% of the CPU lane's experts were in RAM (%.1f hits, %.1f misses a token); read %.1f MB a token "
-                     "(demand and guesses), the CPU lane waited %.1f ms a token for them; %lld prefetched, %lld used, %lld given up "
-                     "unused; slots %lld of %lld, %lld evictions, %lld failed reads; the GPU computed %.1f experts a token from the store "
-                     "(%lld slots visible)\n",
-                     100.0 * h / std::max(1.0, h + m), h / nt, m / nt, (double) (s.store_bytes - s0.store_bytes) / 1e6 / nt,
-                     (s.store_wait_ms - s0.store_wait_ms) / nt, (long long) (s.store_prefetched - s0.store_prefetched),
-                     (long long) (s.store_pf_used - s0.store_pf_used), (long long) (s.store_pf_wasted - s0.store_pf_wasted),
-                     (long long) s.store_slots, (long long) s.store_slots_max, (long long) (s.store_evictions - s0.store_evictions),
-                     (long long) (s.store_fails - s0.store_fails), (double) (s.store_zc - s0.store_zc) / nt,
-                     (long long) s.store_zc_visible);
-    }
     if (s.skip_on >= 0)
         std::fprintf(stderr, "DISK_SKIP auto: %s at the end, %lld switches\n", s.skip_on ? "on" : "off",
                      (long long) s.skip_switches);

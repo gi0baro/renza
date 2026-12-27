@@ -151,8 +151,6 @@
 #
 #  if defined(ZSTD_ARCH_X86_SSE2)
 #    include <emmintrin.h>
-#  elif defined(ZSTD_ARCH_ARM_NEON)
-#    include <arm_neon.h>
 #  endif
 #endif
 

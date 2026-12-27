@@ -442,17 +442,6 @@ bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::
     if (!cpu_mode_) {
         cudaSetDevice(device);
         at_ = device;
-        int cc_major = 0;
-        if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
-            cc_major > 0 && cc_major < 8) {
-            if (cc_major < 7) {
-                // Pascal (sm_60/61/62): no Tensor Cores and 1:64 FP16 rate; use native FP32 cublasSgemm.
-                use_fp32_ = true;
-            } else {
-                // Volta (sm_70) / Turing (sm_75): cuBLAS BF16 GEMM is unavailable; use native FP16 Tensor Cores.
-                use_fp16_ = true;
-            }
-        }
     } else {
         at_ = -1;
     }

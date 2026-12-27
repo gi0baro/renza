@@ -6,7 +6,6 @@
 #include <cstring>
 #include <vector>
 
-#define DS4_Q10_X86 1
 #include <cpuid.h>
 
 namespace strata::ds4::gguf {
@@ -84,12 +83,10 @@ inline uint32_t rd_u32(const uint8_t* p) noexcept {
 
 struct CpuCaps {
     bool avx2 = false;
-    bool avx512 = false;
 };
 
 CpuCaps probe_cpu_caps() noexcept {
     CpuCaps c;
-#if defined(DS4_Q10_X86)
     unsigned r[4] = {0, 0, 0, 0};
     auto cpuid = [&](unsigned leaf, unsigned sub) {
         __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
@@ -108,12 +105,6 @@ CpuCaps probe_cpu_caps() noexcept {
     if ((xcr0 & 0x6ull) != 0x6ull) return c;
     cpuid(7, 0);
     c.avx2 = ((r[1] >> 5) & 1u) != 0;
-    const bool avx512f = ((r[1] >> 16) & 1u) != 0;
-    const bool avx512dq = ((r[1] >> 17) & 1u) != 0;
-    const bool avx512bw = ((r[1] >> 30) & 1u) != 0;
-    const bool avx512vl = ((r[1] >> 31) & 1u) != 0;
-    c.avx512 = c.avx2 && ((xcr0 & 0xE6ull) == 0xE6ull) && avx512f && avx512dq && avx512bw && avx512vl;
-#endif
     return c;
 }
 
@@ -128,17 +119,7 @@ bool q10_cpu_tier_ok(Q10CpuTier tier) noexcept {
     switch (tier) {
         case Q10CpuTier::Scalar: return true;
         case Q10CpuTier::Avx2: return cpu_caps().avx2;
-        case Q10CpuTier::Avx512: return cpu_caps().avx512;
         default: return false;
-    }
-}
-
-const char* q10_cpu_tier_name(Q10CpuTier tier) noexcept {
-    switch (tier) {
-        case Q10CpuTier::Scalar: return "scalar";
-        case Q10CpuTier::Avx2: return "avx2";
-        case Q10CpuTier::Avx512: return "avx512";
-        default: return "?";
     }
 }
 
@@ -147,35 +128,11 @@ Q10CpuTier q10_cpu_tier() noexcept {
         if (const char* env = std::getenv("DS4_Q10_TIER")) {
             if (std::strcmp(env, "scalar") == 0) return Q10CpuTier::Scalar;
             if (std::strcmp(env, "avx2") == 0 && q10_cpu_tier_ok(Q10CpuTier::Avx2)) return Q10CpuTier::Avx2;
-            if (std::strcmp(env, "avx512") == 0 && q10_cpu_tier_ok(Q10CpuTier::Avx512)) return Q10CpuTier::Avx512;
         }
-        if (q10_cpu_tier_ok(Q10CpuTier::Avx512)) return Q10CpuTier::Avx512;
         if (q10_cpu_tier_ok(Q10CpuTier::Avx2)) return Q10CpuTier::Avx2;
         return Q10CpuTier::Scalar;
     }();
     return chosen;
-}
-
-bool q10_dequant_row(const uint8_t* src, float* dst, int64_t n) noexcept {
-    if (n < 0 || (n % kQ10BlockElems) != 0) return false;
-    if (n == 0) return true;
-    if (!src || !dst) return false;
-    const int64_t nb = n / kQ10BlockElems;
-    for (int64_t b = 0; b < nb; ++b) {
-        const uint8_t* blk = src + static_cast<size_t>(b) * kQ10BlockBytes;
-        const float d = fp16_to_f32(rd_u16(blk));
-        const float nd = -d;
-        const uint8_t* qs = blk + 2;
-        float* out = dst + b * kQ10BlockElems;
-        for (int byte_i = 0; byte_i < 16; ++byte_i) {
-            const uint8_t bits = qs[byte_i];
-            float* o = out + byte_i * 8;
-            for (int bit = 0; bit < 8; ++bit) {
-                o[bit] = ((bits >> bit) & 1u) ? d : nd;
-            }
-        }
-    }
-    return true;
 }
 
 bool q10_row_to_bf16(const uint8_t* src, int64_t n, uint16_t* dst) noexcept {
@@ -227,34 +184,6 @@ void q10_quant_act_q8_0(const float* x, int k, void* dst) noexcept {
 float q10_dot_q8_0_scalar(const uint8_t* w_row, const uint8_t* act_q8_0, int n) noexcept {
     const int nb = n / kQ10BlockElems;
     float acc = 0.0f;
-#if defined(DS4_Q10_ARM64)
-    // Baseline ARMv8.0 NEON fast path (ZERO +i8mm flags; safe on M1..M5):
-    // For each 32-element sub-block: expand 32 sign bits -> two 16-byte masks, select +qx or -qx, sum in int16/int32.
-    static constexpr uint8_t kBitMask[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
-    const uint8x16_t vbit = vld1q_u8(kBitMask);
-    for (int b = 0; b < nb; ++b) {
-        const uint8_t* wblk = w_row + static_cast<size_t>(b) * kQ10BlockBytes;
-        const float dw = fp16_to_f32(rd_u16(wblk));
-        const uint8_t* qs = wblk + 2;
-        for (int g = 0; g < 4; ++g) {
-            const uint8_t* ablk = act_q8_0 + static_cast<size_t>(b * 4 + g) * kQ80BlockBytes;
-            const float dx = fp16_to_f32(rd_u16(ablk));
-            const auto* qx = reinterpret_cast<const int8_t*>(ablk + 2);
-            const uint8_t* sg = qs + g * 4;
-            const uint8x16_t m0 = vtstq_u8(vcombine_u8(vdup_n_u8(sg[0]), vdup_n_u8(sg[1])), vbit);
-            const uint8x16_t m1 = vtstq_u8(vcombine_u8(vdup_n_u8(sg[2]), vdup_n_u8(sg[3])), vbit);
-            const int8x16_t x0 = vld1q_s8(qx);
-            const int8x16_t x1 = vld1q_s8(qx + 16);
-            // Overflow-free even for qx == -128: sum(sign * qx) = 2 * sum(qx where bit=1) - sum(all qx)
-            const int32_t sum_all = static_cast<int32_t>(vaddlvq_s8(x0)) + static_cast<int32_t>(vaddlvq_s8(x1));
-            const int32_t sum_pos = static_cast<int32_t>(vaddlvq_s8(vandq_s8(x0, vreinterpretq_s8_u8(m0)))) +
-                                    static_cast<int32_t>(vaddlvq_s8(vandq_s8(x1, vreinterpretq_s8_u8(m1))));
-            const int32_t sum = 2 * sum_pos - sum_all;
-            acc += (dw * dx) * static_cast<float>(sum);
-        }
-    }
-    return acc;
-#else
     for (int b = 0; b < nb; ++b) {
         const uint8_t* wblk = w_row + static_cast<size_t>(b) * kQ10BlockBytes;
         const float dw = fp16_to_f32(rd_u16(wblk));
@@ -272,40 +201,6 @@ float q10_dot_q8_0_scalar(const uint8_t* w_row, const uint8_t* act_q8_0, int n) 
         }
     }
     return acc;
-#endif
-}
-
-float q10_dot_f32_scalar(const uint8_t* w_row, const float* x, int n) noexcept {
-    const int nb = n / kQ10BlockElems;
-    float acc = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        const uint8_t* wblk = w_row + static_cast<size_t>(b) * kQ10BlockBytes;
-        const float dw = fp16_to_f32(rd_u16(wblk));
-        const uint8_t* qs = wblk + 2;
-        const float* xb = x + b * kQ10BlockElems;
-        float bsum = 0.0f;
-        for (int byte_i = 0; byte_i < 16; ++byte_i) {
-            const uint8_t bits = qs[byte_i];
-            const float* xo = xb + byte_i * 8;
-            for (int bit = 0; bit < 8; ++bit) {
-                bsum += ((bits >> bit) & 1u) ? xo[bit] : -xo[bit];
-            }
-        }
-        acc += dw * bsum;
-    }
-    return acc;
-}
-
-float q10_dot_q8_0(const uint8_t* w_row, const uint8_t* act_q8_0, int n) noexcept {
-#if defined(DS4_Q10_X86)
-    switch (q10_cpu_tier()) {
-        case Q10CpuTier::Avx512: return q10_dot_q8_0_avx512(w_row, act_q8_0, n);
-        case Q10CpuTier::Avx2: return q10_dot_q8_0_avx2(w_row, act_q8_0, n);
-        default: return q10_dot_q8_0_scalar(w_row, act_q8_0, n);
-    }
-#else
-    return q10_dot_q8_0_scalar(w_row, act_q8_0, n);
-#endif
 }
 
 size_t q10_act_lut_bytes(int n) noexcept {
@@ -319,35 +214,23 @@ size_t q10_act_lut_bytes(int n) noexcept {
 }
 
 void q10_prepare_act_lut(const void* act_q8_0, int n, void* lut_dst) noexcept {
-#if defined(DS4_Q10_X86)
     const Q10CpuTier tier = q10_cpu_tier();
-    if (tier == Q10CpuTier::Avx512 && q10_cpu_tier_ok(Q10CpuTier::Avx512)) {
-        q10_prepare_act_lut_avx512(act_q8_0, n, lut_dst);
-        return;
-    }
     if (tier == Q10CpuTier::Avx2 && q10_cpu_tier_ok(Q10CpuTier::Avx2)) {
         q10_prepare_act_lut_avx2(act_q8_0, n, lut_dst);
         return;
     }
-#endif
-    // Scalar / ARM64 NEON fallback: just copy raw Q8_0 activation
+    // Scalar fallback: just copy raw Q8_0 activation
     std::memcpy(lut_dst, act_q8_0, static_cast<size_t>(n / kQ80BlockElems) * kQ80BlockBytes);
 }
 
 void q10_rows_lut(const uint8_t* w, size_t rb, int n,
                   const void* const* luts, int nt, float* const* out, int r0, int r1) noexcept {
     if (r0 >= r1 || nt <= 0) return;
-#if defined(DS4_Q10_X86)
     const Q10CpuTier tier = q10_cpu_tier();
-    if (tier == Q10CpuTier::Avx512 && q10_cpu_tier_ok(Q10CpuTier::Avx512)) {
-        q10_rows_lut_avx512_impl(w, rb, n, luts, nt, out, r0, r1);
-        return;
-    }
     if (tier == Q10CpuTier::Avx2 && q10_cpu_tier_ok(Q10CpuTier::Avx2)) {
         q10_rows_lut_avx2_impl(w, rb, n, luts, nt, out, r0, r1);
         return;
     }
-#endif
     for (int r = r0; r < r1; ++r) {
         const uint8_t* row = w + static_cast<size_t>(r) * rb;
         for (int t = 0; t < nt; ++t) {
@@ -356,21 +239,17 @@ void q10_rows_lut(const uint8_t* w, size_t rb, int n,
     }
 }
 
-#if defined(DS4_Q10_X86)
 void q10_gate_up_lut_avx2_impl(const uint8_t* gate, const uint8_t* up, size_t rb, int n,
                                const void* const* luts, int nt, float* const* ff, int r0, int r1, float limit) noexcept;
-#endif
 
 void q10_gate_up_lut(const uint8_t* gate, const uint8_t* up, size_t rb, int n,
                      const void* const* luts, int nt, float* const* ff, int r0, int r1, float limit) noexcept {
     if (r0 >= r1 || nt <= 0) return;
-#if defined(DS4_Q10_X86)
     const Q10CpuTier tier = q10_cpu_tier();
     if (tier == Q10CpuTier::Avx2 && q10_cpu_tier_ok(Q10CpuTier::Avx2)) {
         q10_gate_up_lut_avx2_impl(gate, up, rb, n, luts, nt, ff, r0, r1, limit);
         return;
     }
-#endif
     constexpr int kMaxTok = 64;
     if (nt > kMaxTok) {
         for (int t0 = 0; t0 < nt; t0 += kMaxTok) {
@@ -403,18 +282,10 @@ void q10_gate_up_lut(const uint8_t* gate, const uint8_t* up, size_t rb, int n,
 void q10_rows_tier(Q10CpuTier tier, const uint8_t* w, size_t rb, int n,
                    const void* const* acts_q8_0, int nt, float* const* out, int r0, int r1) noexcept {
     if (r0 >= r1 || nt <= 0) return;
-#if defined(DS4_Q10_X86)
-    if (tier == Q10CpuTier::Avx512 && q10_cpu_tier_ok(Q10CpuTier::Avx512)) {
-        q10_rows_avx512_impl(w, rb, n, acts_q8_0, nt, out, r0, r1);
-        return;
-    }
     if (tier == Q10CpuTier::Avx2 && q10_cpu_tier_ok(Q10CpuTier::Avx2)) {
         q10_rows_avx2_impl(w, rb, n, acts_q8_0, nt, out, r0, r1);
         return;
     }
-#else
-    (void) tier;
-#endif
     for (int r = r0; r < r1; ++r) {
         const uint8_t* row = w + static_cast<size_t>(r) * rb;
         for (int t = 0; t < nt; ++t) {

@@ -48,7 +48,7 @@ typedef half2 ggml_half2;
 #define QK_K 256
 #define K_SCALE_SIZE 12
 
-#if defined(GGML_COMMON_DECL_CUDA) || defined(GGML_COMMON_DECL_HIP) || defined(GGML_COMMON_DECL_SYCL)
+#if defined(GGML_COMMON_DECL_CUDA)
 // for the GPU dot products: QR = values that share one byte position, QI = 32-bit words of quants per block
 
 #define QI1_0 (QK1_0 / 32)
@@ -126,7 +126,7 @@ typedef half2 ggml_half2;
 #define QI3_S (QK_K / (4*QR3_S))
 #define QR3_S 4
 
-#endif // GGML_COMMON_DECL_CUDA || GGML_COMMON_DECL_HIP || GGML_COMMON_DECL_SYCL
+#endif // GGML_COMMON_DECL_CUDA
 
 #define GGML_EXTENSION __extension__
 
@@ -409,7 +409,7 @@ static_assert(sizeof(block_iq4_xs) == 136, "block_iq4_xs: 136 bytes per 256 valu
 #define GGML_TABLE_END() };
 
 #define GGML_COMMON_IMPL
-#elif defined(GGML_COMMON_IMPL_CUDA) || defined(GGML_COMMON_IMPL_HIP) || defined(GGML_COMMON_IMPL_MUSA)
+#elif defined(GGML_COMMON_IMPL_CUDA)
 #include <cstdint>
 
 #define GGML_TABLE_BEGIN(type, name, size) static const __device__ type name[size] = {
@@ -1052,7 +1052,7 @@ GGML_TABLE_END()
 #define NGRID_IQ1S 2048
 #define IQ1S_DELTA 0.125f
 #define IQ1M_DELTA 0.125f
-#if defined(GGML_COMMON_IMPL_C) || defined(GGML_COMMON_IMPL_CPP) || defined(GGML_COMMON_IMPL_METAL)
+#if defined(GGML_COMMON_IMPL_C) || defined(GGML_COMMON_IMPL_CPP)
 // one signed byte per value (the CPU kernels; the Metal IQ1_M matvec and the Metal tile read)
 GGML_TABLE_BEGIN(uint64_t, iq1s_grid, NGRID_IQ1S)
     0xffffffffffffffff, 0xffffffffffffff01, 0xffffffffffff0000, 0xffffffffffff01ff,

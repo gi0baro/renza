@@ -86,7 +86,6 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
 void hc_mix_scale(const float* h, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s);
 
 /// y[t][r] = alpha * sum_k W[r][k] x[t][k], W F16 bits [n][k] (the indexer's weights_proj).
-void gemv_f16(const uint16_t* W, const float* x, int n, int k, int T, float alpha, float* y, cudaStream_t s);
 /// The same for T activations x[t] = x + t ldx into y + t ldy, each weight read once for all of them; each output is
 /// gemv_f16's bit for bit.
 void gemv_f16_rows(const uint16_t* W, const float* x, size_t ldx, int n, int k, int T, float alpha, float* y, size_t ldy,
@@ -242,16 +241,8 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
 /// Lookahead: the m picks a later layer will likely make (its gate's logits on this layer's FFN input, the routing's
 /// score + bias, the m best of n) into req->ahead[t][off ..) for the T tokens - before route_publish, which publishes them.
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s);
-/// The RAM store's picks for the device (a decode token's k plan pointers): those the VRAM table left at 0 whose expert zc_tab has (the
-/// slot's device address) are copied into stage slot i (stride apart, `bytes` each) and the plan then points there.
-void zc_stage(unsigned long long* plan, const int* idx, const unsigned long long* zc_tab, int k, uint8_t* stage, size_t stride, size_t bytes,
-              cudaStream_t s);
 /// Waits (one thread, on the device) until *seq_ptr == seq.
 void wait_seq(const unsigned* seq_ptr, unsigned seq, cudaStream_t s);
-/// True once if the router (route / route_publish) had no pick to make on this device since the last call - every score it was
-/// given NaN (a non-finite gate input) - and clears it; it took a stand-in expert so nothing read out of bounds, but the layer's
-/// output is garbage.  Waits for the stream: call it where the host has the stream's results anyway, not per kernel.
-bool router_nonfinite_take(cudaStream_t s);
 /// A chunk's routed experts as sorted rows: the picks (t, i < k) of T tokens (idx rows kPicks apart) by the virtual
 /// slot vs[expert] (n_vs of them: the VRAM slots, then the experts streamed in), each slot's rows in token order:
 /// bounds[n_vs + 1], row_tok[r], pos[t][i] (the pick's sorted row, rows kPicks apart).
@@ -271,14 +262,6 @@ void iota_rows(int* out, int T, int n, int stride, cudaStream_t s);
 void markov_add(float* logits, const uint16_t* E, const uint16_t* H, const int* tok, int V, int R, cudaStream_t s);
 /// The same bias with the head quantised to Q8_0 blocks of 32 (34 B a block: F16 d and 32 int8, R a multiple of 32).
 void markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const int* tok, int V, int R, cudaStream_t s);
-/// The markov bias over a head group: a member's rows [v0, v0 + vn) of it added to its share of a logits row (erow:
-/// the previous token's E row, BF16, on the device) - markov_add's sums; the share's argmax (the greedy sampler's rule)
-/// into a host-mapped slot {value, index, seq}; every member's slot of the step -> the global argmax into *tok and its
-/// E row (E host-mapped) into erow.
-void markov_share(float* logits, const uint16_t* H, const uint16_t* erow, int vn, int R, cudaStream_t s);
-void argmax_share(const float* row, int vn, int v0, unsigned* slot, unsigned seq, cudaStream_t s);
-void markov_pick(const unsigned* slots, int nm, unsigned seq, int* tok, const uint16_t* E, uint16_t* erow, int R,
-                 cudaStream_t s);
 /// The DSpark confidence: out[t] = sigmoid(w . [x[t] | E[tok[t]]]) (x rows dim floats, w F32 [dim + R]).
 void confidence(const float* x, const uint16_t* E, const int* tok, const float* w, int T, int dim, int R, float* out,
                 cudaStream_t s);
@@ -293,31 +276,7 @@ struct Xfer {
     size_t bytes[4] = {0, 0, 0, 0};
     int n = 0;
 };
-void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s);
-// Windows (WDDM, CUDA and HIP alike) holds launches back until the host waits or queries the stream: the work queued on
-// `s` submitted now (cudaStreamQuery, which does not wait).  Elsewhere nothing.  DS4_WIN_SUBMIT=0: off (A/B tests)
-void win_submit(cudaStream_t s);
-void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s);
-/// Waits (one thread) until flags[i * stride] >= seq for i < n (a pipelined chunk's readers have taken a buffer);
-/// set_flag: *flag = v after a system fence (a reader's acknowledgement).
-void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s);
-void set_flag(unsigned* flag, unsigned v, cudaStream_t s);
 /// tab_set: n (address, value) pairs, *pairs[2i] = pairs[2i + 1], in one launch (the expert cache's table entries).
 void tab_set(const unsigned long long* pairs, int n, cudaStream_t s);
-/// A tensor-parallel group's all-reduce: host-mapped rows data[member][slot] (stride floats), flags[member][slot]
-/// (32 apart).  x (n floats, n % 4 == 0: this member's partial) -> the sum of the nm members' partials in member order,
-/// the same bits on every member; seq counts the group's all-reduces (the same on each member), slot = seq % slots.
-struct ArGroup {
-    float* data = nullptr;
-    unsigned* flags = nullptr;
-    size_t stride = 0;
-    int nm = 1, slots = 4;
-    // three members or more: a reduce-scatter + all-gather (each member sums its chunk of every block's range, in
-    // member order, then reads the others' sums) - [slots][stride] sums, [2][nm][slots][kArBlocks][8] flags
-    float* sums = nullptr;
-    unsigned* bflags = nullptr;
-};
-constexpr int kArBlocks = 64;
-void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s);
 
 }  // namespace strata::ds4

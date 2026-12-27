@@ -423,10 +423,10 @@ __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, co
     }
 }
 
-// mode: g_expert_mode (kbench: 1 = first matrix only, 2 = second only); i8: 1 = int8 activations, 2 = 16-bit (two int8 planes)
+// i8: 1 = int8 activations, 2 = 16-bit (two int8 planes)
 inline void launch_pairs_q(const ExpDesc* tab, const int* ids, const int* pl, int np, int K10, float clamp_scale, const uint8_t* e8p,
-                           ExpertScratch& sc, cudaStream_t st, int mode, int i8) {
-    if (mode != 2) {
+                           ExpertScratch& sc, cudaStream_t st, int i8) {
+    {
         for (int p0 = 0; p0 < np; p0 += 65535) {
             const int chunk = std::min(65535, np - p0);
             if (i8 >= 2) k_w1q<true><<<dim3(4096 / 128, chunk), 256, 0, st>>>(tab, ids, pl, sc.z, e8p, K10, clamp_scale, sc.aq, sc.as, p0);
@@ -434,7 +434,7 @@ inline void launch_pairs_q(const ExpDesc* tab, const int* ids, const int* pl, in
         }
     }
     if (g_probe) g_probe("x_w1");
-    if (mode != 1) {
+    {
         for (int p0 = 0; p0 < np; p0 += 65535) {
             const int chunk = std::min(65535, np - p0);
             if (i8 >= 2) k_w2q<2, true><<<dim3(768 / 16, chunk), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y, p0);

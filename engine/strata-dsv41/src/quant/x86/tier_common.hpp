@@ -19,7 +19,7 @@
 #define STRATA_NOFUSE(v) __asm__("" : "+x"(v))
 
 // ggml's own choice: F16C hardware conversions where the flavour has them (same values as the software ones for every finite input), software otherwise.
-#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
+#if defined(__F16C__)
 namespace strata::quant {
 inline float h2f(uint16_t h) { return _cvtsh_ss(h); }
 inline uint16_t f2h(float f) { return _cvtss_sh(f, 0); }

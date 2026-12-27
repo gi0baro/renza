@@ -5,14 +5,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include "strata/kernels/dp4a.hpp"
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 610)
-#undef __dp4a
-#define __dp4a(a, b, c) strata_dp4a((a), (b), (c))
-#endif
 __device__ __forceinline__ uint4 ncx_ldcs_u4(const uint4* p) { return __ldcs(p); }
-__device__ __forceinline__ int ncx_atomic_add_agent(int* addr, int val) { return atomicAdd(addr, val); }
-__device__ __forceinline__ int ncx_atomic_add_system(int* addr, int val) { return atomicAdd_system(addr, val); }
 #include <cstdint>
 #include "ncx_iq_codec.cuh"
 
@@ -95,58 +88,6 @@ __device__ __forceinline__ float mat_dec(int code, const uint8_t* base, int rows
     const size_t el = (size_t)row * (size_t)cols + (size_t)col;
     const uint8_t* sb = base + (el >> 8) * (size_t)sb_bytes(code);
     return sb_dec(code, sb, (int)(el & 255), e8p);
-}
-
-// Warp-cooperative dot of one 256-weight superblock slice of a matrix row with x[0..255] (smem/global float, indexed
-// from the slice start): lane l owns weights 8l..8l+7, so every code reads a few contiguous bytes per lane.
-//   rowbase: SK codes -> start of the row's superblocks; MXFP4 -> (base, rows, K) are used instead
-__device__ __forceinline__ float lane_dot_sb(int code, const uint8_t* base, int rows, int K, int row, int sbi, const float* xs, int lane,
-                                             const uint8_t* e8p) {
-    const float4 xa = *reinterpret_cast<const float4*>(xs + lane * 8);
-    const float4 xb = *reinterpret_cast<const float4*>(xs + lane * 8 + 4);
-    const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
-    float acc = 0.f;
-    if (code == DC_MX) {
-        const uint8_t* p0 = base + (size_t)row * (K >> 1) + (size_t)sbi * 128;
-        const uint8_t* sc = base + (size_t)rows * (K >> 1) + (size_t)row * (K >> 5) + (size_t)sbi * 8;
-        const uint32_t nb = *reinterpret_cast<const uint32_t*>(p0 + lane * 4);
-        const float m = ue8m0_f((int)sc[lane >> 2]);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint32_t byte = (nb >> (8 * j)) & 0xFFu;
-            acc = fmaf(e2m1_val(byte & 15), xv[2 * j], acc);
-            acc = fmaf(e2m1_val(byte >> 4), xv[2 * j + 1], acc);
-        }
-        return acc * m;
-    }
-    const uint8_t* sb = base + ((size_t)row * (K >> 8) + (size_t)sbi) * (size_t)sb_bytes(code);
-    const float eff = ld_half_le(sb) * ((float)sb[2 + (lane >> 3)] * (1.0f / 255.0f));
-    if (code == DC_E8P) {
-        const uint16_t v = *reinterpret_cast<const uint16_t*>(sb + 6 + 2 * lane);
-        const uint2 tv = *reinterpret_cast<const uint2*>(e8p + (v & 255u) * 8);
-        const uint32_t sg = v >> 8;
-        const uint32_t mw[2] = {tv.x, tv.y};
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const float mag = (float)((mw[k >> 2] >> (8 * (k & 3))) & 0xFFu);
-            acc = fmaf(((sg >> k) & 1u) ? -mag : mag, xv[k], acc);
-        }
-        return acc * eff;
-    }
-    if (code == DC_S3) {
-        const uint16_t lo = *reinterpret_cast<const uint16_t*>(sb + 6 + 2 * lane);
-        const uint32_t hi = sb[70 + lane];
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const uint32_t q = ((lo >> (2 * k)) & 3u) | (((hi >> k) & 1u) << 2);
-            acc = fmaf((float)q - 3.5f, xv[k], acc);
-        }
-        return acc * eff;
-    }
-    // generic fallback (other codes): per element
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) acc = fmaf(sb_dec(code, sb, lane * 8 + k, e8p), xv[k], acc);
-    return acc;
 }
 
 // ---- the same dot split into explicit load phases so that many independent chains can be in flight at once ----
@@ -265,12 +206,6 @@ __device__ __forceinline__ uint32_t quant4_group(const float (&v)[4], int lane, 
     *scale_out = sc;
     (void)lane;
     return w;
-}
-
-__device__ __forceinline__ float sb_dot(int code, const SbRaw& r, const float* xs, int lane) {
-    float xv[8];
-    load_x8(xs, lane, xv);
-    return sb_dot_x(code, r, xv);
 }
 
 }  // namespace ncx

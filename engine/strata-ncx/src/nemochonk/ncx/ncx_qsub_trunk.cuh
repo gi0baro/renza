@@ -82,7 +82,6 @@ __global__ void k_relayout_s3(const uint8_t* __restrict__ raw, uint8_t* __restri
 // ------------------------------------------------------------------------------------------------
 template <typename OutT> __device__ __forceinline__ OutT qsub_cvt_deq(float v);
 template <> __device__ __forceinline__ __nv_bfloat16 qsub_cvt_deq<__nv_bfloat16>(float v) { return __float2bfloat16_rn(v); }
-template <> __device__ __forceinline__ __half qsub_cvt_deq<__half>(float v) { return __float2half_rn(fminf(fmaxf(v, -65504.f), 65504.f)); }
 
 template <int CODE, typename OutT = __nv_bfloat16>
 __global__ void k_dequant_qsub(const uint8_t* __restrict__ raw, const uint8_t* __restrict__ hi, const uint16_t* __restrict__ sd,
@@ -159,8 +158,6 @@ __global__ void __launch_bounds__(256)
             }
         }
     }
-    ncpdl::trigger();
-    ncpdl::wait();
     if (row >= N) return;
 
     float acc[MT];
@@ -224,8 +221,6 @@ __global__ void __launch_bounds__(256)
     k_gemv_qsub_dg_gen(const uint8_t* __restrict__ raw, const uint8_t* __restrict__ hi, const uint16_t* __restrict__ sd,
                        const uint32_t* __restrict__ su, const int8_t* __restrict__ xh, const int8_t* __restrict__ xl,
                        const float* __restrict__ xsc, int M, int N, int K, OutT* __restrict__ y) {
-    ncpdl::trigger();
-    ncpdl::wait();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + warp;
     if (row >= N) return;
@@ -669,8 +664,7 @@ static void pp_qsub_launch_ns(const uint8_t* raw, const uint8_t* hi, const uint1
 template <int CODE, bool X16, typename OutT>
 static void pp_qsub_launch_code(const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                                 int M, int N, int K, OutT* y, cudaStream_t st) {
-    if (g_pp_major >= 8) pp_qsub_launch_ns<CODE, X16, 3, OutT>(raw, hi, sd, su, M, N, K, y, st);
-    else pp_qsub_launch_ns<CODE, X16, 2, OutT>(raw, hi, sd, su, M, N, K, y, st);
+    pp_qsub_launch_ns<CODE, X16, 3, OutT>(raw, hi, sd, su, M, N, K, y, st);
 }
 
 template <typename OutT>
@@ -709,12 +703,6 @@ void launch_dequant_qsub(int code, const uint8_t* raw, const uint8_t* hi, const 
     if (code == DC_S4) qsub::k_dequant_qsub<DC_S4, __nv_bfloat16><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
     else if (code == DC_S3) qsub::k_dequant_qsub<DC_S3, __nv_bfloat16><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
     else if (code == DC_MX) qsub::k_dequant_qsub<DC_MX, __nv_bfloat16><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
-}
-void launch_dequant_qsub_h(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
-                           int N, int K, bool fwht, __half* out, cudaStream_t st) {
-    if (code == DC_S4) qsub::k_dequant_qsub<DC_S4, __half><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
-    else if (code == DC_S3) qsub::k_dequant_qsub<DC_S3, __half><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
-    else if (code == DC_MX) qsub::k_dequant_qsub<DC_MX, __half><<<N, 128, 0, st>>>(raw, hi, sd, su, K, fwht ? 1 : 0, out);
 }
 void launch_pp_gemm_qsub_bf16(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                               const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {

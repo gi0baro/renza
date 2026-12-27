@@ -1,4 +1,3 @@
-upstream/strata-0.1.45/
 build/
 build-*/
 __pycache__/

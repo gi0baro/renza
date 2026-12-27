@@ -1,6 +1,6 @@
 // Strata cleanroom CPU expert lane for strata-dsv41 (ZERO ggml-cpu dependency).
 // Uses Strata's own cleanroom quant layer (engine/src/quant: strata::quant) for all IQ/K-quant/Q8_0/MXFP4
-// block types and ds4_q10_cpu (Scalar/AVX2/AVX-512) for Q1_0 (GGUF type 41).
+// block types and ds4_q10_cpu (Scalar/AVX2) for Q1_0 (GGUF type 41).
 #include "ds4_gguf_cpu.hpp"
 #include "ds4_q10_cpu.hpp"
 
@@ -165,8 +165,6 @@ void gg_cpu_quant(int act, const float* x, int k, void* dst) {
     std::fprintf(stderr, "ds4: no cleanroom CPU activation quantizer for type %d\n", act);
     std::abort();
 }
-
-void gg_cpu_set_iq256(int) {}
 
 void gg_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                     float* const* ff, int r0, int r1, float limit) {

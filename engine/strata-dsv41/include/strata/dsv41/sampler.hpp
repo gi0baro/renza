@@ -75,22 +75,4 @@ void sample_draft(const float* logits, int n_tokens, int n_vocab, const SamplerP
 void sample_verify(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p, const SpecList* q,
                    const int* draft, int* out, void* stream, const int* history = nullptr, int history_len = 0);
 
-// The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
-// tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.
-// `tail` is what the state consumed before the window, `window[0]` the fed-back token and `window[1..]` the
-// drafts: row t is exactly the history plain decode counts when it picks the token after `window[t]`, so drafting
-// cannot change which tokens are penalised.  Row 0 alone is the single row the engine staged before 0.1.19.
-inline void penalty_rows(const int32_t* tail, int64_t n_tail, const int32_t* window, int T, int h, int32_t* out) {
-    for (int t = 0; t < T; ++t) {
-        int32_t* row = out + (size_t) t * (size_t) h;
-        const int64_t avail = n_tail + t + 1;                      // tail + window[0..t]
-        const int take = (int) std::min<int64_t>(h, avail);
-        std::fill(row, row + (h - take), -1);
-        for (int j = 0; j < take; ++j) {
-            const int64_t i = avail - take + j;                     // index into (tail, window)
-            row[h - take + j] = i < n_tail ? tail[i] : window[i - n_tail];
-        }
-    }
-}
-
 }  // namespace strata::dsv41k

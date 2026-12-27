@@ -587,82 +587,6 @@ __global__ void __launch_bounds__(128, 4) k_mqa_prefill_tc_w4(
 #endif
 }
 
-// Portable Whole-Row Prefill MQA (WHOLE_ROW=true, zero split-KV merge launch) for HIP and sm < 80.
-__global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_portable(
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k_cache,
-    const __nv_bfloat16* __restrict__ v_cache,
-    const int32_t* __restrict__ sparse_idx,
-    int topk, __nv_bfloat16* __restrict__ out,
-    int pos_start, int n_heads) {
-    const int t = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int wid = tid >> 5;
-    const int lane = tid & 31;
-    const int th = t * n_heads + wid;
-    const int kv_len = sparse_idx ? topk : (pos_start + t + 1);
-    const int32_t* sp_row = sparse_idx ? (sparse_idx + (size_t)t * topk) : nullptr;
-
-    __shared__ __align__(16) uint4 s_k[8][32];
-    __shared__ __align__(16) uint4 s_v[8][32];
-
-    const uint4 qb = *reinterpret_cast<const uint4*>(q + (size_t)th * 256 + lane * 8);
-    const __nv_bfloat16* qp = reinterpret_cast<const __nv_bfloat16*>(&qb);
-    float qv[8];
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) qv[i] = __bfloat162float(qp[i]) * 0.0625f;
-
-    float m_max = -3.402823466e+38f;
-    float l_sum = 0.0f;
-    float a[8] = {};
-
-    const int is_v = tid >> 8;
-    const int ld_tk = (tid >> 5) & 7;
-    const int ld_d8 = tid & 31;
-
-    for (int base = 0; base < kv_len; base += 8) {
-        const int cnt = min(8, kv_len - base);
-        int kv_pos = -1;
-        if (ld_tk < cnt) kv_pos = sp_row ? sp_row[base + ld_tk] : (base + ld_tk);
-        if (kv_pos >= 0) {
-            if (!is_v) s_k[ld_tk][ld_d8] = *reinterpret_cast<const uint4*>(k_cache + (size_t)kv_pos * 256 + ld_d8 * 8);
-            else s_v[ld_tk][ld_d8] = *reinterpret_cast<const uint4*>(v_cache + (size_t)kv_pos * 256 + ld_d8 * 8);
-        }
-        __syncthreads();
-
-        #pragma unroll 1
-        for (int tk = 0; tk < cnt; ++tk) {
-            const int p = sp_row ? sp_row[base + tk] : (base + tk);
-            if (p < 0) continue;
-            const uint4 kb = s_k[tk][lane];
-            const __nv_bfloat16* kp = reinterpret_cast<const __nv_bfloat16*>(&kb);
-            float dot = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) dot = fmaf(qv[i], __bfloat162float(kp[i]), dot);
-            #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
-
-            const float nm = fmaxf(m_max, dot);
-            const float alpha = (m_max <= -3.0e38f) ? 0.0f : expf(m_max - nm);
-            const float pr = expf(dot - nm);
-
-            const uint4 vb = s_v[tk][lane];
-            const __nv_bfloat16* vp = reinterpret_cast<const __nv_bfloat16*>(&vb);
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) a[i] = fmaf(a[i], alpha, pr * __bfloat162float(vp[i]));
-            l_sum = fmaf(l_sum, alpha, pr);
-            m_max = nm;
-        }
-        __syncthreads();
-    }
-
-    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    __nv_bfloat16 ob[8];
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) ob[i] = __float2bfloat16_rn(a[i] * inv_l);
-    *reinterpret_cast<uint4*>(out + (size_t)th * 256 + lane * 8) = *reinterpret_cast<const uint4*>(ob);
-}
-
 static bool launch_dsa_indexer_scores_fast_impl(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                                                 const __nv_bfloat16* idx_k_cache, float* scores,
                                                 int pos_start, int T, int idx_heads, int idx_dim, int sm_ver, cudaStream_t st) {
@@ -682,9 +606,9 @@ static void launch_topk_det_fast_impl(const float* scores, int stride, int32_t* 
 
 static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                               const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
-                                              int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
+                                              int pos_start, int T, int n_heads, cudaStream_t st) {
     if (T <= 8 || n_heads != 16) return false;
-    if (sm_ver >= 80) {
+    {
         if (sparse_idx != nullptr) {
             k_mqa_prefill_tc_w4<true><<<T, 128, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads, T);
             return true;
@@ -693,8 +617,6 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv
             return true;
         }
     }
-    k_mqa_prefill_whole_row_portable<<<T, 512, 0, st>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads);
-    return true;
 }
 
 }  // namespace dsapp

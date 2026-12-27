@@ -44,12 +44,8 @@ MXK_ATTR inline __m256 group_dw(const uint8_t* p, const float* e8) {
 // ---------------------------------------------------------------- 256-bit: a pair of blocks a step
 // a pair's codes (a1: values 0..15 of both blocks, a2: 16..31) times x1 / x2: 8 int32 lanes, block A's 4 then B's 4
 MXK_ATTR inline __m256i pair_dot(__m256i a1, __m256i a2, __m256i x1, __m256i x2) {
-#if defined(MXK_VNNI)
-    return _mm256_dpbusd_avx_epi32(_mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), a1, x1), a2, x2);
-#else
     const __m256i p = _mm256_add_epi16(_mm256_maddubs_epi16(a1, x1), _mm256_maddubs_epi16(a2, x2));
     return _mm256_madd_epi16(p, _mm256_set1_epi16(1));
-#endif
 }
 
 template <int N>
@@ -106,7 +102,6 @@ MXK_ATTR inline void rows_n(const uint8_t* w, size_t rb, int k, int r0, int r1, 
     }
 }
 
-#if !defined(MXK_VNNI)
 // blocks [b0, b1) of x (x at block b0's first value) into act, the bytes of quant_scalar (ds4_gguf_cpu.cpp): the same
 // IEEE division and round-half-even conversion, the same max
 MXK_ATTR inline void quant(const float* x, int b0, int b1, uint8_t* act, int k) {
@@ -150,76 +145,8 @@ MXK_ATTR inline void quant(const float* x, int b0, int b1, uint8_t* act, int k) 
         corr[lane] = -12 * s;
     }
 }
-#endif
 #endif  // MXK_256
 
-#if defined(MXK_512)
-// ---------------------------------------------------------------- 512-bit: a quad of blocks a step
-MXK_ATTR inline __m512i quad_dot(__m512i a1, __m512i a2, __m512i x1, __m512i x2) {
-#if defined(MXK_VNNI)
-    return _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), a1, x1), a2, x2);
-#else
-    const __m512i p = _mm512_add_epi16(_mm512_maddubs_epi16(a1, x1), _mm512_maddubs_epi16(a2, x2));
-    return _mm512_madd_epi16(p, _mm512_set1_epi16(1));
-#endif
-}
-
-template <int N>
-MXK_ATTR inline void rows_n(const uint8_t* w, size_t rb, int k, int r0, int r1, const void* const* act, float* const* y,
-                            const float* e8, int pf) {
-    const __m512i lut = _mm512_broadcast_i32x4(_mm_setr_epi8(12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0));
-    const __m512i m4 = _mm512_set1_epi8(0x0f);
-    // a quad's 16 lanes after adjacent-pair sums: block j's halves in lanes 4 j and 4 j + 2; the group's two quads ->
-    // the 8 blocks in lane order (0 2 4 6 1 3 5 7), first halves (pa) and second halves (pb)
-    const __m512i pa = _mm512_setr_epi32(0, 8, 16, 24, 4, 12, 20, 28, 0, 0, 0, 0, 0, 0, 0, 0);
-    const __m512i pb = _mm512_setr_epi32(2, 10, 18, 26, 6, 14, 22, 30, 0, 0, 0, 0, 0, 0, 0, 0);
-    const int ng = k / 256;
-    const int8_t* xq[N];
-    const float* xd[N];
-    const int32_t* xc[N];
-    for (int i = 0; i < N; ++i) {
-        const uint8_t* a = (const uint8_t*) act[i];
-        xq[i] = (const int8_t*) a;
-        xd[i] = (const float*) (a + k);
-        xc[i] = (const int32_t*) (a + k + k / 8);
-    }
-    for (int r = r0; r < r1; ++r) {
-        const uint8_t* p = w + (size_t) r * rb;
-        __m256 acc[N];
-        for (int i = 0; i < N; ++i) acc[i] = _mm256_setzero_ps();
-        for (int G = 0; G < ng; ++G, p += 8 * kBlockBytes) {
-            if (pf > 0) _mm_prefetch((const char*) p + pf, _MM_HINT_T0);
-            const __m256 dw = group_dw(p, e8);
-            __m512i h0[N];
-            for (int qd = 0; qd < 2; ++qd) {   // the group's quads: blocks 4 qd .. 4 qd + 3
-                const uint8_t* pq = p + 4 * qd * kBlockBytes;
-                __m512i c = _mm512_castsi128_si512(_mm_loadu_si128((const __m128i*) (pq + 1)));
-                c = _mm512_inserti32x4(c, _mm_loadu_si128((const __m128i*) (pq + 18)), 1);
-                c = _mm512_inserti32x4(c, _mm_loadu_si128((const __m128i*) (pq + 35)), 2);
-                c = _mm512_inserti32x4(c, _mm_loadu_si128((const __m128i*) (pq + 52)), 3);
-                const __m512i a1 = _mm512_shuffle_epi8(lut, _mm512_and_si512(c, m4));
-                const __m512i a2 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(c, 4), m4));
-                const int o = (2 * G + qd) * 128;
-                for (int i = 0; i < N; ++i) {
-                    const __m512i s = quad_dot(a1, a2, _mm512_loadu_si512((const void*) (xq[i] + o)),
-                                               _mm512_loadu_si512((const void*) (xq[i] + o + 64)));
-                    const __m512i h = _mm512_add_epi32(s, _mm512_shuffle_epi32(s, (_MM_PERM_ENUM) 0xB1));
-                    if (qd == 0) {
-                        h0[i] = h;
-                        continue;
-                    }
-                    const __m512i ta = _mm512_permutex2var_epi32(h0[i], pa, h), tb = _mm512_permutex2var_epi32(h0[i], pb, h);
-                    const __m256i tot = _mm256_add_epi32(
-                        _mm256_add_epi32(_mm512_castsi512_si256(ta), _mm512_castsi512_si256(tb)),
-                        _mm256_loadu_si256((const __m256i*) (xc[i] + 8 * G)));
-                    acc[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot), _mm256_mul_ps(dw, _mm256_loadu_ps(xd[i] + 8 * G)), acc[i]);
-                }
-            }
-        }
-        for (int i = 0; i < N; ++i) y[i][r - r0] = hsum256(acc[i]);
-    }
-}
-#endif  // MXK_512
 
 // y[i][r - r0] for every i < n, in calls of up to 8 activations; e8 the 256 E8M0 scales as F32 (2^(e - 128)), pf the
 // bytes to prefetch ahead in a row (0: none)
@@ -247,5 +174,3 @@ MXK_ATTR inline void rows(const uint8_t* w, size_t rb, int k, int r0, int r1, co
 #undef MXK_NS
 #undef MXK_ATTR
 #undef MXK_256
-#undef MXK_512
-#undef MXK_VNNI

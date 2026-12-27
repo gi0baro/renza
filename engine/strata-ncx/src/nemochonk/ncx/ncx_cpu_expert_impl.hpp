@@ -61,7 +61,6 @@ void rows_dot_scalar(const Tables& T, int code, const uint8_t* base, int rows, i
 using Post128Fn = void (*)(float* h, int mode);
 void post128_scalar(float* h, int mode);
 void post128_avx2(float* h, int mode);
-void post128_avx512(float* h, int mode);
 void post128_avx1(float* h, int mode);
 
 // multi-RHS: outs[m][i] = dot(row r0+i, xs[m]) for m < M (M tokens routed to the same expert; weights decoded once)
@@ -73,8 +72,6 @@ inline void rows_dot_m_scalar(const Tables& T, int code, const uint8_t* base, in
 }
 void rows_dot_m_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                      const float* const* xs, int M, float* const* outs);
-void rows_dot_m_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
-                       const float* const* xs, int M, float* const* outs);
 void rows_dot_m_avx1(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                      const float* const* xs, int M, float* const* outs);
 // ---- int8 activation path (optional): x quantised per 64-block to int8 (abs-max / 127, so -127..127) ----
@@ -90,7 +87,6 @@ struct QAct {
 };
 // S3 orders: VBMI multishift decode (position p = 8j+k -> element 32*(j&1) + 8*(j>>1) + k) and the AVX2 byte-shift
 // decode (position p = 16h+i -> element 4i+h)
-inline int s3_perm_elem(int p) { const int j = p >> 3, k = p & 7; return 32 * (j & 1) + 8 * (j >> 1) + k; }
 inline int s3_perm_elem_avx2(int p) { return 4 * (p & 15) + (p >> 4); }
 // quantise n (multiple of 64) floats
 inline void quant_act(const float* x, int n, const uint8_t* s3perm, int8_t* qn, int8_t* qs3, int8_t* qmx, float* d, float* qsum) {
@@ -116,19 +112,13 @@ inline void quant_act(const float* x, int n, const uint8_t* s3perm, int8_t* qn, 
 using RowsDotQFn = void (*)(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                             const float* x, const QAct& q, float* out);
 
-void rows_dot_q_avx512vnni(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
-                           const float* x, const QAct& q, float* out);
 void rows_dot_q_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                      const float* x, const QAct& q, float* out);
 void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
                    float* out);
-void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
-                     float* out);
 void rows_dot_avx1(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
                    float* out);
 void rows_dot_iq_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
 void rows_dot_iq_m_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
-void rows_dot_iq_avx512(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
-void rows_dot_iq_m_avx512(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
 
 }  // namespace ncx::cpux

@@ -5,15 +5,6 @@
 //   Pass 2: 4 parallel LoRA slots on (d0, h_cur) -> up to 4 more drafts (LiteTree top-8 bilinear rescoring, D-Cut confidence gate)
 //   verify: trunk over [y_cur, d0..], accept the longest matching prefix, emit the first mismatching target token as the bonus.
 
-static inline float h_silu(float x) { return x / (1.0f + std::exp(-x)); }
-static inline float h_sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
-static inline float bf2f(uint16_t b) {
-    uint32_t u = (uint32_t)b << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
 static inline ncx::MtpLmHeadView make_lm_view(const QLin& w) {
     ncx::MtpLmHeadView v;
     v.code = w.code;
@@ -57,7 +48,7 @@ bool Engine::load_dmtp(const std::string& path) {
                                          : ((m.hot_experts >= NEXP || m.router_mode == 1) ? TOPK : 6);
     {
         int w_req = std::getenv("NCX_MTP_WINDOW") ? std::atoi(std::getenv("NCX_MTP_WINDOW"))
-                                                  : ((arch.vram_bytes >= (size_t)36 << 30) ? 16384 : 8192);
+                                                  : 8192;
         w_req = std::max(1024, std::min(32768, w_req));
         int wp2 = 1024;
         while ((wp2 << 1) <= w_req) wp2 <<= 1;
@@ -377,18 +368,6 @@ void Engine::mtp_flush_ctx() {
     m.pend_toks.clear();
 }
 
-ncx::MtpProxyResult Engine::mtp_score_head(const bf16* h_row) {
-    Mtp& m = mtp;
-    mtp_flush_ctx();
-    ncx::launch_mtp_proxy_head(h_row, lm_head.fwht, make_lm_view(lm_head),
-                               m.d_dvocab, m.d_proxy_codes, m.d_proxy_scales, Mtp::PROXY_TILES,
-                               m.d_proxy_xrot, m.d_proxy_act, m.d_proxy_tm, m.d_proxy_tz,
-                               m.d_proxy_cval, m.d_proxy_crow, m.d_proxy_out, st);
-    CK(cudaMemcpyAsync(m.h_proxy_out, m.d_proxy_out, sizeof(ncx::MtpProxyResult), cudaMemcpyDeviceToHost, st));
-    CK(cudaStreamSynchronize(st));
-    return *m.h_proxy_out;
-}
-
 // Single-row (N=1) CUDA-Graph-capturable MTP body:
 //   - Split W_e / W_h parallel on (st, st2) with explicit u0 += u0_e (skipped when reuse_row=true)
 //   - Dual-stream ShortcutMoE: st runs Attention + Shared Expert while st2 runs Hot-64 MXFP4 Routed Experts
@@ -578,121 +557,4 @@ void Engine::argmax_rows(int n, int* out) {
     CK(cudaMemcpyAsync(r, d_amax_id, (size_t)n * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
     for (int i = 0; i < n; ++i) out[i] = (int)r[i];
-}
-
-// greedy generation; use_spec=false is the plain T=1 path (same entry point so the two can be compared)
-int Engine::spec_generate(const std::vector<int>& prompt, int max_new, std::vector<int>& out, bool use_spec) {
-    Mtp& m = mtp;
-    const int EOS = 2;
-    reset();
-    m.reset_ring(0);
-    out.clear();
-    const int Pn = (int)prompt.size();
-    bool have_prev = false;
-    for (int o = 0; o < Pn; o += Tmax) {
-        const int T = std::min(Tmax, Pn - o);
-        forward(prompt.data() + o, T);
-        if (use_spec) {
-            const int first_cell = std::max(0, (Pn - 1) - m.W_mtp);
-            const int c_beg = have_prev ? (o - 1) : o;
-            const int c_end = o + T - 1;
-            const int run_beg = std::max(c_beg, first_cell);
-            const int run_end = std::min(c_end, Pn - 1);
-            if (run_beg < run_end) {
-                if (m.mpos < run_beg) { m.mpos = run_beg; m.mpos_lo = std::max(m.mpos_lo, run_beg); }
-                if (have_prev && run_beg == o - 1) {
-                    int t0 = prompt[(size_t)o];
-                    mtp_forward(&t0, m.h_prev, 1, nullptr, true);
-                    if (run_end > o) {
-                        for (int off = 0; off < run_end - o; off += m.scratch_rows) {
-                            const int n = std::min(m.scratch_rows, (run_end - o) - off);
-                            mtp_forward(prompt.data() + o + 1 + off, d_final_h + (size_t)off * H, n, nullptr, true);
-                        }
-                    }
-                } else {
-                    for (int off = 0; off < run_end - run_beg; off += m.scratch_rows) {
-                        const int n = std::min(m.scratch_rows, (run_end - run_beg) - off);
-                        mtp_forward(prompt.data() + run_beg + 1 + off, d_final_h + (size_t)(run_beg - o + off) * H, n, nullptr, true);
-                    }
-                }
-            } else if (c_end > m.mpos) {
-                m.mpos = c_end;
-                m.mpos_lo = std::max(m.mpos_lo, c_end);
-            }
-            if (o + T - 1 >= first_cell - 1 || o + T == Pn) {
-                CK(cudaMemcpyAsync(m.h_prev, d_final_h + (size_t)(T - 1) * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, st));
-                have_prev = true;
-            }
-        }
-        if (o + T == Pn) logits(T - 1, 1);
-    }
-    if (use_spec) mtp_begin_request(prompt.data(), Pn);
-    int y_cur = argmax_row0();
-    out.push_back(y_cur);
-    if (!use_spec) {
-        while ((int)out.size() < max_new && y_cur != EOS) {
-            forward(&y_cur, 1);
-            logits(0, 1);
-            y_cur = argmax_row0();
-            out.push_back(y_cur);
-        }
-        return (int)out.size();
-    }
-    mtp_note_tokens(&y_cur, 1);
-    while ((int)out.size() < max_new && y_cur != EOS) {
-        ++m.cycles;
-        const double tc0 = now_s();
-        // ---- Chained Fast Partial-MTP depth 1..7 via CUDA Graph + 2-bit proxy head ----
-        const int max_d = std::max(1, std::min({acfg.mtp_max_depth, 7, max_new - (int)out.size()}));
-        const int p0 = m.mpos;
-        ncx::MtpProxyResult pr = mtp_draft_step(&y_cur, p0, 0);
-        m.mpos = p0 + 1;
-        std::vector<int> chain{pr.tok};
-        for (int d = 1; d < max_d; ++d) {
-            if (pr.tok == EOS || pr.prob < m.dcut) break;
-            const int prev_tok = chain.back();
-            pr = mtp_draft_step(&prev_tok, p0 + d, d + 1);
-            chain.push_back(pr.tok);
-        }
-        const int K = (int)chain.size();
-        m.drafted += (uint64_t)K;
-        const double tcv = now_s(); m.t_draft += tcv - tc0;
-        // ---- batched verification: trunk over [y_cur, chain...] with GDP history ----
-        std::vector<int> vt((size_t)K + 1);
-        vt[0] = y_cur;
-        for (int i = 0; i < K; ++i) vt[(size_t)i + 1] = chain[(size_t)i];
-        const int pos0 = pos;
-        record_hist = true;
-        forward(vt.data(), K + 1);
-        record_hist = false;
-        logits(0, K + 1);
-        int am[8];
-        argmax_rows(K + 1, am);
-        int n_acc = 0;
-        while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
-        // emit accepted drafts and the bonus target token
-        bool stop = false;
-        for (int j = 0; j < n_acc && !stop; ++j) {
-            if ((int)out.size() >= max_new) { stop = true; break; }
-            out.push_back(chain[(size_t)j]);
-            if (chain[(size_t)j] == EOS) stop = true;
-        }
-        const int bonus = am[n_acc];
-        if (!stop && (int)out.size() < max_new) out.push_back(bonus);
-        if (n_acc > 0) mtp_note_tokens(chain.data(), n_acc);
-        mtp_note_tokens(&bonus, 1);
-        m.accepted += (uint64_t)n_acc;
-        m.emitted += (uint64_t)n_acc + 1;
-        const double tcp = now_s(); m.t_verify += tcp - tcv;
-        // commit the accepted GDP state (y_cur + n_acc drafts) in ONE single 2D-grid launch across all GDP layers
-        ncx::launch_gdp_commit(m.d_gdp_commit, m.n_gdp_commit, n_acc + 1, GDP_HEADS, -1e30f, st);
-        pos = pos0 + n_acc + 1;
-        // MTP cache sync: pairs (chain[j], h after token j) for the accepted drafts
-        if (n_acc > 0 && !stop && (int)out.size() < max_new) mtp_forward(chain.data(), d_final_h, n_acc, nullptr, true);
-        CK(cudaMemcpyAsync(m.h_prev, d_final_h + (size_t)n_acc * H, (size_t)H * 2, cudaMemcpyDeviceToDevice, st));
-        y_cur = bonus;
-        m.t_post += now_s() - tcp;
-        if (stop) break;
-    }
-    return (int)out.size();
 }

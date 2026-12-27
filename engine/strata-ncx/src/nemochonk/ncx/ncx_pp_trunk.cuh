@@ -19,44 +19,17 @@ __device__ __forceinline__ void cp4(uint32_t dst, const void* src, bool pred) {
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 template <int N>
 __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-// Turing: no cp.async; the copy is a plain load + store (the stage is complete when the call returns)
-__device__ __forceinline__ void cp16(uint32_t dst, const void* src, bool pred) {
-    uint4 v = make_uint4(0, 0, 0, 0);
-    if (pred) v = *reinterpret_cast<const uint4*>(src);
-    asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" ::"r"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
-}
-__device__ __forceinline__ void cp4(uint32_t dst, const void* src, bool pred) {
-    const unsigned v = pred ? *reinterpret_cast<const unsigned*>(src) : 0u;
-    asm volatile("st.shared.u32 [%0], %1;" ::"r"(dst), "r"(v) : "memory");
-}
-__device__ __forceinline__ void cp_commit() {}
-template <int N>
-__device__ __forceinline__ void cp_wait() {}
 #endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 __device__ __forceinline__ void ldsm_x4(uint32_t addr, uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 }
-#if __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void mma_s8(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-#else
-// sm_75: only m8n8k16. The m16n8k32 tile = 4 of them: rows 0-7 / 8-15 (a0,a2 / a1,a3) x k 0-15 / 16-31 (b0 / b1)
-__device__ __forceinline__ void mma8_s8(int& d0, int& d1, uint32_t a, uint32_t b) {
-    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};" : "+r"(d0), "+r"(d1) : "r"(a), "r"(b));
-}
-__device__ __forceinline__ void mma_s8(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    mma8_s8(d[0], d[1], a[0], b0);
-    mma8_s8(d[0], d[1], a[2], b1);
-    mma8_s8(d[2], d[3], a[1], b0);
-    mma8_s8(d[2], d[3], a[3], b1);
-}
-#endif
 #endif
 
 constexpr int PP_BM = 128, PP_BN = 128, PP_THREADS = 256;
@@ -440,8 +413,6 @@ bool pp_trunk_init(int max_rows, int max_k, int x16) {
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    if (major < 7) return false;
-    if (major == 7 && minor < 5) return false;  // sm_70 has no int8 MMA
     g_pp_major = major;
     g_pp_minor = minor;
     g_pp_x16 = x16 ? 1 : 0;
@@ -499,8 +470,7 @@ static void pp_gemm_launch(const int8_t* q, const float* sc, int M, int N, int K
     static const int sm86_env = std::getenv("NCX_PP_SM86") ? std::atoi(std::getenv("NCX_PP_SM86")) : -1;
     const bool use_sm86 = (sm86_env >= 0) ? (sm86_env != 0) : (g_pp_major == 8 && g_pp_minor < 9);
     if (use_sm86) pp_gemm_launch_sm86<X16>(q, sc, M, N, K, y, st);
-    else if (g_pp_major >= 8) pp_gemm_launch_ns<X16, 3>(q, sc, M, N, K, y, st);
-    else pp_gemm_launch_ns<X16, 2>(q, sc, M, N, K, y, st);  // Turing: 64 KB of shared memory per block at most
+    else pp_gemm_launch_ns<X16, 3>(q, sc, M, N, K, y, st);
 }
 
 void launch_pp_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs,

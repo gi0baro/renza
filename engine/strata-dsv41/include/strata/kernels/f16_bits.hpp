@@ -25,7 +25,7 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
+#if defined(__CUDACC__)
 #define STRATA_HD __host__ __device__
 #else
 #define STRATA_HD

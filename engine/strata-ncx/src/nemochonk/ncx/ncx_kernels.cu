@@ -4,7 +4,6 @@
 
 #include "ncx_codec.cuh"
 #include "../nc_pdl.cuh"
-#include <cooperative_groups.h>
 
 #include <algorithm>
 #include <chrono>
@@ -13,7 +12,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "ncx_hip_dpp.cuh"  // RDNA2: register-file lane exchanges (bit-identical)
 
 
 namespace ncx {
@@ -52,7 +50,7 @@ __device__ __forceinline__ void warp_fwht128(float (&v)[4], int lane) {
     for (int i = 0; i < 4; ++i) v[i] *= 0.08838834764831845f;
 }
 
-// sp-pp-bw: experts whose two matrices are MXFP4 / S3_K / E8P can run on the sm_120 block-scaled MMA kernels (ncx_expert_bw.inc)
+// sp-pp-bw: experts whose two matrices are MXFP4 / S3_K / E8P can run on the sm_120 block-scaled MMA kernels
 __device__ __forceinline__ bool ncx_bw_ok(const ExpDesc& d) {
     return (d.c1 == DC_MX || d.c1 == DC_S3 || d.c1 == DC_E8P) && (d.c2 == DC_MX || d.c2 == DC_S3 || d.c2 == DC_E8P);
 }
@@ -66,7 +64,6 @@ __device__ __forceinline__ float act_relu2(float x, float clamp_scale) {
 template <typename OutT> __device__ __forceinline__ OutT cvt_out(float v);
 template <> __device__ __forceinline__ float cvt_out<float>(float v) { return v; }
 template <> __device__ __forceinline__ __nv_bfloat16 cvt_out<__nv_bfloat16>(float v) { return __float2bfloat16_rn(v); }
-template <> __device__ __forceinline__ __half cvt_out<__half>(float v) { return __float2half_rn(v); }
 
 // one block (128 threads) per matrix row; W = decode(code) [ -> FWHT128 along the columns ]
 template <typename OutT>
@@ -267,54 +264,13 @@ void launch_decode_bf16(int code, const uint8_t* src, int rows, int cols, bool f
     }
     k_decode_mat<__nv_bfloat16><<<rows, 128, 0, st>>>(code, src, rows, cols, fwht ? 1 : 0, e8p, out);
 }
-void launch_decode_f32(int code, const uint8_t* src, int rows, int cols, bool fwht, const uint8_t* e8p,
-                       float* out, cudaStream_t st) {
-    if (is_gguf_iq_code(code) && !fwht && (cols & 255) == 0) {
-        const int n_sb = (int)(((size_t)rows * (size_t)cols) >> 8);
-        if (is_r4_iq_code(code)) { iqtrunk::try_launch_decode_r4<float>(code, src, n_sb, out, st); return; }
-        k_decode_iq_mat<float><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out);
-        return;
-    }
-    k_decode_mat<float><<<rows, 128, 0, st>>>(code, src, rows, cols, fwht ? 1 : 0, e8p, out);
-}
-void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half* out, cudaStream_t st) {
-    const int n_sb = (int)(((size_t)rows * (size_t)cols) >> 8);
-    if (is_r4_iq_code(code)) { iqtrunk::try_launch_decode_r4<__half>(code, src, n_sb, out, st); return; }
-    k_decode_iq_mat<__half><<<(n_sb + 7) / 8, 256, 0, st>>>(code, src, n_sb, out);
-}
 bool launch_repack_iq_to_r4(int src_code, const uint8_t* src, uint8_t* dst, int64_t total_blocks, cudaStream_t st) {
     return launch_repack_iq_to_r4_impl(src_code, src, dst, total_blocks, st);
 }
 
 // ------------------------------------------------------------------------------------------------
-__global__ void k_gather_embed(const __nv_bfloat16* __restrict__ table, const int* __restrict__ ids, int T, int H,
-                               __nv_bfloat16* __restrict__ out) {
-    const int t = blockIdx.x;
-    const __nv_bfloat16* row = table + (size_t)ids[t] * H;
-    for (int h = threadIdx.x; h < H; h += blockDim.x) out[(size_t)t * H + h] = row[h];
-}
-void launch_gather_embed(const __nv_bfloat16* table, const int* d_ids, int T, int H, __nv_bfloat16* out, cudaStream_t st) {
-    k_gather_embed<<<T, 256, 0, st>>>(table, d_ids, T, H, out);
-}
-
-// ------------------------------------------------------------------------------------------------
 // Routed experts. z [T,768] bf16 (the latent), ids [T*10], wts [T*10].
 // ------------------------------------------------------------------------------------------------
-// zp = plain float copy, zh = FWHT128 of z (per 128 block); block per token, 128 threads
-__global__ void k_latent_prep(const __nv_bfloat16* __restrict__ z, int L, float* __restrict__ zp, float* __restrict__ zh) {
-    __shared__ float s[128];
-    const int t = blockIdx.x, tid = threadIdx.x;
-    for (int cb = 0; cb < L; cb += 128) {
-        const float v = __bfloat162float(z[(size_t)t * L + cb + tid]);
-        zp[(size_t)t * L + cb + tid] = v;
-        s[tid] = v;
-        __syncthreads();
-        fwht128_smem(s, tid);
-        zh[(size_t)t * L + cb + tid] = s[tid];
-        __syncthreads();
-    }
-}
-
 // W1: h[p][r] = dot(row r of w1 (4096 x 768), x), one warp per row; grid (4096/8, P)
 template <int NCX_W1R>
 __global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
@@ -601,20 +557,6 @@ __global__ void k_expert_combine_f64(const float* __restrict__ y, const float* _
     }
 }
 
-__global__ void k_expert_combine_accum(const ExpDesc* __restrict__ tab, const int32_t* __restrict__ ids,
-                                       const float* __restrict__ y, const float* __restrict__ wts, int K10,
-                                       float* __restrict__ z_acc, int first_group) {
-    const int t = blockIdx.x;
-    for (int j = threadIdx.x; j < 768; j += blockDim.x) {
-        float acc = first_group ? 0.f : z_acc[(size_t)t * 768 + j];
-        for (int k = 0; k < K10; ++k) {
-            const size_t p = (size_t)t * K10 + k;
-            if (tab[ids[p]].base != nullptr) acc = fmaf(y[p * 768 + j], wts[p], acc);
-        }
-        z_acc[(size_t)t * 768 + j] = acc;
-    }
-}
-
 __global__ void k_expert_combine_accum_f64(const ExpDesc* __restrict__ tab, const int32_t* __restrict__ ids,
                                            const float* __restrict__ y, const float* __restrict__ wts, int K10,
                                            double* __restrict__ z_acc, int first_group) {
@@ -632,12 +574,6 @@ __global__ void k_expert_combine_accum_f64(const ExpDesc* __restrict__ tab, cons
     }
 }
 
-__global__ void k_f32_to_bf16(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
-    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
-        dst[i] = __float2bfloat16_rn(src[i]);
-    }
-}
-
 __global__ void k_f64_to_bf16(const double* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t n) {
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
         dst[i] = __float2bfloat16_rn((float)src[i]);
@@ -650,13 +586,10 @@ __global__ void k_f64_to_bf16(const double* __restrict__ src, __nv_bfloat16* __r
 void (*g_probe)(const char*) = nullptr;
 int g_expert_i8 = 0;
 int g_trunk_dp = 0;
-int g_expert_mode = 0;  // kbench only: 1 = w1 kernel only, 2 = w2 kernel only
 static int g_cur_T = 0;  // sp-moe: token rows of the forward call that launches the experts (set by the callers); the grouped TF32 path is a function of this ONLY, never of the pair count of a launch
 #define NCX_GROUPED_MIN_T 32
 static int g_grouped_dp4a = 0;
 static int g_grouped_on = 0;  // set from the arch table (set_grouped_prefill)
-static int g_bw_on = 0;       // sp-pp-bw: sm_120 block-scaled MXFP4 experts in the grouped prefill path (set_bw_experts; needs the sm_120a image)
-static int g_bw_x2 = 0;       // M2: 0 = 1-plane MXFP8 (BT4=96, 2 CTAs/SM); set_bw_experts sets 1 unless NCX_BW_X2=0
 #include "ncx_expert_grouped.inc"  // NVIDIA: TF32 / INT8 / sm_120 block-scaled mma.sync experts; AMD: INT8/f16 WMMA & RDNA2 fdot2 experts (ncx_expert_grouped_hip.inc)
 #include "ncx_oldtc_experts.cuh"  // sp-pp-old: FP16 wmma variant for sm_70 / sm_75
 void set_grouped_f16(bool on) { g_grouped_h_on = on ? 1 : 0; }
@@ -666,27 +599,6 @@ int g_expert_int8 = 0;      // int8 activations + dp4a expert kernels (arch tabl
 void set_grouped_dp4a(int mode) { g_grouped_dp4a = mode; }
 void set_grouped_prefill(bool on) { g_grouped_on = on ? 1 : 0; }
 void set_grouped_i8(int mode) { g_grouped_i8 = mode; }
-void set_bw_experts(bool on) {
-    g_bw_on = 0;
-    if (!on) return;
-    int dev = 0, major = 0, minor = 0, flag = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    if (major != 12 || minor != 0) return;  // sm_120 (RTX 50, PRO 6000); GB10 (sm_121) would need its own image
-    {   // does the image loaded for this GPU carry the sm_120a instructions? (a tiny kernel reports the feature macro of the pass it was compiled in)
-        int* d = nullptr;
-        if (cudaMalloc(&d, sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); return; }
-        cudaMemset(d, 0, sizeof(int));
-        k_bw_feat<<<1, 1>>>(d);
-        if (cudaMemcpy(&flag, d, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) { (void)cudaGetLastError(); flag = 0; }
-        cudaFree(d);
-    }
-    std::fprintf(stderr, "[ncx] BW experts (sm_120a block-scaled MXFP4 MMA): %s\n", flag == 1 ? "on" : "off (no sm_120a image)");
-    if (flag != 1) return;
-    g_bw_on = 1;
-    g_bw_x2 = std::getenv("NCX_BW_X2") ? std::atoi(std::getenv("NCX_BW_X2")) : 1;
-}
 void set_expert_rows(int t) { g_cur_T = t; }
 void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
@@ -789,11 +701,11 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
             iqexp::launch_iq_experts(tab, d_ids, d_pairs, np, K10, clamp_scale, sc, st);
             return;
         }
-        if (g_expert_mode != 2) {
+        {
             k_expert_iq_w1<<<dim3(4096 / 16, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, K10, sc.h);
         }
         if (g_probe) g_probe("x_w1");
-        if (g_expert_mode != 1) {
+        {
             k_expert_iq_w2<<<dim3(768 / 4, np), 256, 4096 * sizeof(float), st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.y);
         }
         if (g_probe) g_probe("x_w2");
@@ -803,11 +715,11 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
     if (launch_expert_pairs_grouped(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st)) return;
     if (g_probe) g_probe("x_prep");
     if (g_expert_i8 && sc.aq && sc.as) {
-        sm86q::launch_pairs_q(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st, g_expert_mode, g_expert_i8);
+        sm86q::launch_pairs_q(tab, d_ids, d_pairs, np, K10, clamp_scale, e8p, sc, st, g_expert_i8);
         if (g_probe) g_probe("x_w2");
         return;
     }
-    if (g_expert_mode != 2) {
+    {
         for (int p0 = 0; p0 < np; p0 += 65535) {
             const int chunk = std::min(65535, np - p0);
             const dim3 g1(4096 / (8 * g_w1r), chunk);
@@ -825,7 +737,7 @@ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pair
         }
     }
     if (g_probe) g_probe("x_w1");
-    if (g_expert_mode != 1) {
+    {
         for (int p0 = 0; p0 < np; p0 += 65535) {
             const int chunk = std::min(65535, np - p0);
             const dim3 g2(768 / (8 * g_w2p), chunk);
@@ -851,17 +763,9 @@ void launch_expert_combine(const float* y, const float* wts, int T, int K10, __n
     else       k_expert_combine<<<T, 256, 0, st>>>(y, wts, K10, z_out);
     if (g_probe) g_probe("x_combine");
 }
-void launch_expert_combine_accum(const ExpDesc* tab, const int32_t* ids, const float* y, const float* wts, int T, int K10,
-                                 float* z_acc, bool first_group, cudaStream_t st) {
-    k_expert_combine_accum<<<T, 256, 0, st>>>(tab, ids, y, wts, K10, z_acc, first_group ? 1 : 0);
-}
 void launch_expert_combine_accum_f64(const ExpDesc* tab, const int32_t* ids, const float* y, const float* wts, int T, int K10,
                                      double* z_acc, bool first_group, cudaStream_t st) {
     k_expert_combine_accum_f64<<<T, 256, 0, st>>>(tab, ids, y, wts, K10, z_acc, first_group ? 1 : 0);
-}
-void launch_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t n, cudaStream_t st) {
-    const unsigned blocks = (unsigned)std::min<size_t>((n + 255) / 256, 65535);
-    k_f32_to_bf16<<<blocks, 256, 0, st>>>(src, dst, n);
 }
 void launch_f64_to_bf16(const double* src, __nv_bfloat16* dst, size_t n, cudaStream_t st) {
     const unsigned blocks = (unsigned)std::min<size_t>((n + 255) / 256, 65535);
@@ -1053,8 +957,6 @@ __global__ void k_gemv_q8f(const int8_t* __restrict__ q, const float* __restrict
             ee[c] = sr0[base >> 6];
         }
     }
-    ncpdl::trigger();
-    ncpdl::wait();  // PDL: x is the output of the previous kernel; the weights above are not
     for (int ch = warp; ch < K / 128; ch += 8) {
         float v[4];
         const __nv_bfloat16* xr = x + ch * 128 + lane * 4;
@@ -1138,11 +1040,9 @@ void launch_l2_prefetch(const void* p, size_t bytes, unsigned* sink, int blocks,
 }
 bool gemv_fused_supported(int K) { return K == 1536 || K == 3072 || K == 4096 || K == 6144; }
 #include "ncx_sm86_trunk.cuh"
-#include "ncx_oldtc.cuh"  // sp-pp-old: FP16 tensor-core prefill helpers for sm_70 / sm_75
 #include "ncx_pp_trunk.cuh"
 #include "ncx_pp_trunk_dp4a.cuh"
 #include "ncx_qsub_trunk.cuh"
-#include "ncx_hip_trunk.cuh"
 void launch_gemv_qsub_bf16(int code, const uint8_t* raw, const uint8_t* hi, const uint16_t* sd, const uint32_t* su,
                            const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {
     if (code == DC_S4) qsub::launch_dg_code<DC_S4, __nv_bfloat16>(raw, hi, sd, su, x, M, N, K, fwht, act, cs, y, st);
@@ -1217,84 +1117,6 @@ void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x
     sm86q::launch_dm<false, float>(q, sc, x, M, N, K, fwht, 0.f, y, st);
 }
 
-// ncx gbench: trunk GEMV variants on the real shapes with rotating weight buffers (the memory-side cache must not serve the repeats)
-int gemv_bench_main() {
-    struct Shape { int N, K; const char* what; };
-    const Shape shapes[] = {{18528, 3072, "gdp in"}, {3072, 1536, "gdp wo"}, {4096, 3072, "dsa wq / shared w1"}, {3072, 4096, "dsa wo / shared w2"},
-                            {12288, 3072, "dense w1"}, {3072, 12288, "dense w2"}, {262144, 3072, "lm head"}};
-    cudaEvent_t a, b;
-    cudaEventCreate(&a);
-    cudaEventCreate(&b);
-    {   // host-side cost of one launch of a real kernel (tiny grid, so the GPU is never the limit)
-        int8_t* q = nullptr; float* sc = nullptr; __nv_bfloat16 *x = nullptr, *y = nullptr;
-        cudaMalloc(&q, 64 * 1536); cudaMalloc(&sc, 64 * 24 * 4); cudaMalloc(&x, 1536 * 2); cudaMalloc(&y, 64 * 2);
-        cudaMemset(q, 1, 64 * 1536); cudaMemset(sc, 0, 64 * 24 * 4); cudaMemset(x, 0, 3072);
-        for (int w = 0; w < 200; ++w) gemv_fused_dispatch<false, __nv_bfloat16>(q, sc, x, 64, 1536, true, 0.f, y, 0);
-        cudaDeviceSynchronize();
-        const int n = 3000;
-        auto t0 = std::chrono::steady_clock::now();
-        for (int w = 0; w < n; ++w) gemv_fused_dispatch<false, __nv_bfloat16>(q, sc, x, 64, 1536, true, 0.f, y, 0);
-        auto t1 = std::chrono::steady_clock::now();
-        cudaDeviceSynchronize();
-        auto t2 = std::chrono::steady_clock::now();
-        std::printf("host launch cost of k_gemv_q8f (tiny grid): issue %.2f us/launch, with sync %.2f us/launch\n",
-                    std::chrono::duration<double, std::micro>(t1 - t0).count() / n, std::chrono::duration<double, std::micro>(t2 - t0).count() / n);
-        cudaFree(q); cudaFree(sc); cudaFree(x); cudaFree(y);
-    }
-    for (const Shape& s : shapes) {
-        if (!gemv_fused_supported(s.K)) continue;
-        const size_t wb = (size_t)s.N * s.K;
-        const int nb = (int)std::max<size_t>(1, (size_t)(std::getenv("NCX_GB_MB") ? std::atoi(std::getenv("NCX_GB_MB")) : 768) * (1u << 20) / wb);
-        std::vector<int8_t*> q((size_t)nb);
-        std::vector<float*> sc((size_t)nb);
-        for (int i = 0; i < nb; ++i) {
-            cudaMalloc(&q[(size_t)i], wb);
-            cudaMalloc(&sc[(size_t)i], wb / 64 * 4);
-            cudaMemset(q[(size_t)i], 0x11 + i, wb);
-            std::vector<float> h(wb / 64, 0.01f);
-            cudaMemcpy(sc[(size_t)i], h.data(), h.size() * 4, cudaMemcpyHostToDevice);
-        }
-        __nv_bfloat16 *x = nullptr, *y = nullptr;
-        cudaMalloc(&x, (size_t)s.K * 2);
-        cudaMalloc(&y, (size_t)s.N * 2);
-        {
-            std::vector<uint16_t> hx((size_t)s.K);
-            for (size_t i = 0; i < hx.size(); ++i) { const float f = 0.5f * std::sin(0.37f * (float)i); uint32_t u; std::memcpy(&u, &f, 4); hx[i] = (uint16_t)(u >> 16); }
-            cudaMemcpy(x, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
-        }
-        const double mb = (double)wb * (1.0 + 4.0 / 64.0) / 1e6;
-        std::printf("N=%d K=%d (%s) %.1f MB\n", s.N, s.K, s.what, mb);
-        auto run = [&](const char* name, auto&& fn) {
-            const int it = 60;
-            for (int w = 0; w < 6; ++w) fn(w % nb);
-            cudaEventRecord(a, 0);
-            for (int w = 0; w < it; ++w) fn(w % nb);
-            cudaEventRecord(b, 0);
-            cudaEventSynchronize(b);
-            float ms = 0;
-            cudaEventElapsedTime(&ms, a, b);
-            std::vector<uint16_t> hy(8);
-            cudaMemcpy(hy.data(), y, 16, cudaMemcpyDeviceToHost);
-            std::printf("   %-28s %8.1f us  %6.0f GB/s\n", name, 1000.0 * ms / it, mb * 1e6 / (1e-3 * ms / it) / 1e9);
-        };
-        const bool fw = true;
-        run("current k_gemv_q8f", [&](int i) { gemv_fused_dispatch<false, __nv_bfloat16>(q[(size_t)i], sc[(size_t)i], x, s.N, s.K, fw, 0.f, y, 0); });
-        if (s.K != 12288) {
-            run("sm86 dm (x16)", [&](int i) { sm86q::launch_dm<false, __nv_bfloat16>(q[(size_t)i], sc[(size_t)i], x, 1, s.N, s.K, fw, 0.f, y, 0); });
-            for (int rw : {1, 2, 4})
-                for (int x16 : {1, 0}) {
-                    char nm[64];
-                    std::snprintf(nm, sizeof nm, "hip q8h rw=%d %s", rw, x16 ? "x16" : "x8");
-                    run(nm, [&](int i) { hipq::launch_h<false, __nv_bfloat16>(rw, x16 != 0, q[(size_t)i], sc[(size_t)i], x, s.N, s.K, fw, 0.f, y, 0); });
-                }
-        }
-        for (int i = 0; i < nb; ++i) { cudaFree(q[(size_t)i]); cudaFree(sc[(size_t)i]); }
-        cudaFree(x);
-        cudaFree(y);
-    }
-    return 0;
-}
-
 // CPU-computed expert outputs go into their pair rows of the y buffer (the combine kernel then sums all ten per token)
 __global__ void k_scatter_rows(const float* __restrict__ src, const int* __restrict__ pidx, int n, float* __restrict__ y) {
     const int r = blockIdx.x;
@@ -1303,76 +1125,6 @@ __global__ void k_scatter_rows(const float* __restrict__ src, const int* __restr
 }
 void launch_scatter_rows(const float* src, const int* pidx, int n, float* y, cudaStream_t st) {
     if (n > 0) k_scatter_rows<<<n, 256, 0, st>>>(src, pidx, n, y);
-}
-
-// kbench helper: plain 16-byte streaming read of the selected slabs (upper bound of what any expert kernel can reach at this size)
-__global__ void k_stream_slabs(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, int np, const uint32_t* __restrict__ nbytes,
-                               unsigned long long* __restrict__ sink) {
-    const int p = blockIdx.y;
-    if (p >= np) return;
-    const uint4* b = reinterpret_cast<const uint4*>(tab[ids[p]].base);
-    const uint32_t n16 = nbytes[p] / 16;
-    unsigned long long acc = 0;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x) {
-        const uint4 v = ncx_ldcs_u4(b + i);
-        acc += v.x ^ v.y ^ v.z ^ v.w;
-    }
-    if (acc == 0x123456789ull) sink[0] = acc;
-}
-void launch_stream_slabs(const ExpDesc* tab, const int* ids, int np, const uint32_t* nbytes, unsigned long long* sink, int blocks_x, cudaStream_t st) {
-    k_stream_slabs<<<dim3(blocks_x, np), 256, 0, st>>>(tab, ids, np, nbytes, sink);
-}
-
-// Draft head helper: per row of n floats -> top-8 positions + values (descending) and the softmax maximum 1 / sum(exp(x - max)).
-// One block of 256 threads per row; 8 block-wide argmax rounds that skip the already chosen positions.
-__global__ void k_top8_softmax(const float* __restrict__ lg, int n, int* __restrict__ top_pos, float* __restrict__ top_val, float* __restrict__ pmax) {
-    __shared__ float sv[8];
-    __shared__ int si[8];
-    __shared__ int chosen[8];
-    __shared__ float red[256];
-    __shared__ int redi[256];
-    const float* row = lg + (size_t)blockIdx.x * n;
-    const int tid = threadIdx.x;
-    for (int r = 0; r < 8; ++r) {
-        float bv = -3.0e38f;
-        int bi = -1;
-        for (int i = tid; i < n; i += 256) {
-            bool skip = false;
-            for (int c = 0; c < r; ++c) skip |= (chosen[c] == i);
-            const float v = row[i];
-            if (!skip && v > bv) { bv = v; bi = i; }
-        }
-        red[tid] = bv;
-        redi[tid] = bi;
-        __syncthreads();
-        for (int s = 128; s > 0; s >>= 1) {
-            if (tid < s) {
-                const float ov = red[tid + s];
-                const int oi = redi[tid + s];
-                if (ov > red[tid] || (ov == red[tid] && oi >= 0 && (redi[tid] < 0 || oi < redi[tid]))) { red[tid] = ov; redi[tid] = oi; }
-            }
-            __syncthreads();
-        }
-        if (tid == 0) { chosen[r] = redi[0]; sv[r] = red[0]; si[r] = redi[0]; }
-        __syncthreads();
-    }
-    const float mx = sv[0];
-    float se = 0.f;
-    for (int i = tid; i < n; i += 256) se += __expf(row[i] - mx);
-    red[tid] = se;
-    __syncthreads();
-    for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s) red[tid] += red[tid + s];
-        __syncthreads();
-    }
-    if (tid == 0) pmax[blockIdx.x] = 1.0f / red[0];
-    if (tid < 8) {
-        top_pos[blockIdx.x * 8 + tid] = si[tid];
-        top_val[blockIdx.x * 8 + tid] = sv[tid];
-    }
-}
-void launch_top8_softmax(const float* lg, int rows, int n, int* top_pos, float* top_val, float* pmax, cudaStream_t st) {
-    k_top8_softmax<<<rows, 256, 0, st>>>(lg, n, top_pos, top_val, pmax);
 }
 
 // q8 -> BF16 [N,K] (with the inverse FWHT128 over the columns), block per row
@@ -1618,8 +1370,6 @@ __global__ void __launch_bounds__(256) k_wide_step_v4(
         }
     }
 
-    ncpdl::trigger();
-    ncpdl::wait();
 
     float4* st0 = reinterpret_cast<float4*>(streams + (int64_t)t * 3 * H);
     float4* st1 = st0 + H4;
@@ -1745,187 +1495,6 @@ __global__ void __launch_bounds__(256) k_wide_step_v4(
     }
 }
 
-// 4-CTA Hopper/Blackwell cluster fused wide_step for H = 3072 (H4 = 768 = 4 * 192 threads -> 1 float4/thread, zero loop, 4x SM parallelism at T=1..8)
-template <int NREADS, bool DO_WRITE>
-__global__ void __launch_bounds__(192) k_wide_step_c4(
-    float* __restrict__ streams,
-    const __nv_bfloat16* __restrict__ update,
-    const __nv_bfloat16* __restrict__ extra_update,
-    const float* __restrict__ write_param,
-    const float* __restrict__ ret_param,
-    float max_forget,
-    const float* __restrict__ rp0, const __nv_bfloat16* __restrict__ nw0, __nv_bfloat16* __restrict__ out0,
-    const float* __restrict__ rp1, const __nv_bfloat16* __restrict__ nw1, __nv_bfloat16* __restrict__ out1,
-    int H, float eps, bool prebaked) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    namespace cg = cooperative_groups;
-    cg::cluster_group cl = cg::this_cluster();
-    const int cr = (int)cl.block_rank();
-    const int t = blockIdx.y;
-    const int tid = threadIdx.x;
-    const int H4 = 768;
-    const int i = cr * 192 + tid;
-
-    float w0 = 0.f, w1 = 0.f, w2 = 0.f, r0 = 1.f, r1 = 1.f, r2 = 1.f;
-    if constexpr (DO_WRITE) {
-        w0 = prebaked ? write_param[0] : (2.0f * gdppp::fm_sigmoid(write_param[0]));
-        w1 = prebaked ? write_param[1] : (2.0f * gdppp::fm_sigmoid(write_param[1]));
-        w2 = prebaked ? write_param[2] : (2.0f * gdppp::fm_sigmoid(write_param[2]));
-        r0 = prebaked ? ret_param[0] : (1.0f - max_forget + max_forget * gdppp::fm_sigmoid(ret_param[0]));
-        r1 = prebaked ? ret_param[1] : (1.0f - max_forget + max_forget * gdppp::fm_sigmoid(ret_param[1]));
-        r2 = prebaked ? ret_param[2] : (1.0f - max_forget + max_forget * gdppp::fm_sigmoid(ret_param[2]));
-    }
-    float f0a = 0.f, f0b = 0.f, f0c = 0.f;
-    float f1a = 0.f, f1b = 0.f, f1c = 0.f;
-    uint2 wreg0 = make_uint2(0u, 0u), wreg1 = make_uint2(0u, 0u);
-    if constexpr (NREADS >= 1) {
-        f0a = prebaked ? rp0[0] : gdppp::fm_sigmoid(rp0[0]);
-        f0b = prebaked ? rp0[1] : gdppp::fm_sigmoid(rp0[1]);
-        f0c = prebaked ? rp0[2] : gdppp::fm_sigmoid(rp0[2]);
-        wreg0 = reinterpret_cast<const uint2*>(nw0)[i];
-    }
-    if constexpr (NREADS >= 2) {
-        f1a = prebaked ? rp1[0] : gdppp::fm_sigmoid(rp1[0]);
-        f1b = prebaked ? rp1[1] : gdppp::fm_sigmoid(rp1[1]);
-        f1c = prebaked ? rp1[2] : gdppp::fm_sigmoid(rp1[2]);
-        wreg1 = reinterpret_cast<const uint2*>(nw1)[i];
-    }
-
-    ncpdl::trigger();
-    ncpdl::wait();
-
-    float4* st0 = reinterpret_cast<float4*>(streams + (int64_t)t * 3 * H);
-    float4* st1 = st0 + H4;
-    float4* st2 = st1 + H4;
-    float4 a = st0[i];
-    float4 b = st1[i];
-    float4 c = st2[i];
-    if constexpr (DO_WRITE) {
-        const uint2 ub = reinterpret_cast<const uint2*>(update)[(int64_t)t * H4 + i];
-        float2 u01 = ws_bf162_to_f32x2(ub.x);
-        float2 u23 = ws_bf162_to_f32x2(ub.y);
-        if (extra_update != nullptr) {
-            const uint2 eb = reinterpret_cast<const uint2*>(extra_update)[(int64_t)t * H4 + i];
-            const float2 e01 = ws_bf162_to_f32x2(eb.x);
-            const float2 e23 = ws_bf162_to_f32x2(eb.y);
-            u01.x += e01.x; u01.y += e01.y;
-            u23.x += e23.x; u23.y += e23.y;
-        }
-        a.x = fmaf(a.x, r0, w0 * u01.x); a.y = fmaf(a.y, r0, w0 * u01.y);
-        a.z = fmaf(a.z, r0, w0 * u23.x); a.w = fmaf(a.w, r0, w0 * u23.y);
-        b.x = fmaf(b.x, r1, w1 * u01.x); b.y = fmaf(b.y, r1, w1 * u01.y);
-        b.z = fmaf(b.z, r1, w1 * u23.x); b.w = fmaf(b.w, r1, w1 * u23.y);
-        c.x = fmaf(c.x, r2, w2 * u01.x); c.y = fmaf(c.y, r2, w2 * u01.y);
-        c.z = fmaf(c.z, r2, w2 * u23.x); c.w = fmaf(c.w, r2, w2 * u23.y);
-        st0[i] = a; st1[i] = b; st2[i] = c;
-    }
-    if constexpr (NREADS == 0) return;
-
-    float4 m0 = make_float4(0.f, 0.f, 0.f, 0.f);
-    float4 m1 = make_float4(0.f, 0.f, 0.f, 0.f);
-    float ssq0 = 0.0f, ssq1 = 0.0f;
-    if constexpr (NREADS >= 1) {
-        m0.x = ws_bf16_round(fmaf(a.x, f0a, fmaf(b.x, f0b, c.x * f0c)));
-        m0.y = ws_bf16_round(fmaf(a.y, f0a, fmaf(b.y, f0b, c.y * f0c)));
-        m0.z = ws_bf16_round(fmaf(a.z, f0a, fmaf(b.z, f0b, c.z * f0c)));
-        m0.w = ws_bf16_round(fmaf(a.w, f0a, fmaf(b.w, f0b, c.w * f0c)));
-        ssq0 = fmaf(m0.x, m0.x, fmaf(m0.y, m0.y, fmaf(m0.z, m0.z, m0.w * m0.w)));
-    }
-    if constexpr (NREADS >= 2) {
-        m1.x = ws_bf16_round(fmaf(a.x, f1a, fmaf(b.x, f1b, c.x * f1c)));
-        m1.y = ws_bf16_round(fmaf(a.y, f1a, fmaf(b.y, f1b, c.y * f1c)));
-        m1.z = ws_bf16_round(fmaf(a.z, f1a, fmaf(b.z, f1b, c.z * f1c)));
-        m1.w = ws_bf16_round(fmaf(a.w, f1a, fmaf(b.w, f1b, c.w * f1c)));
-        ssq1 = fmaf(m1.x, m1.x, fmaf(m1.y, m1.y, fmaf(m1.z, m1.z, m1.w * m1.w)));
-    }
-
-    __shared__ float s_w0[6];
-    __shared__ float s_w1[6];
-    __shared__ float s_part[2];
-    __shared__ float s_inv[2];
-    const int lane = tid & 31;
-    const int wid = tid >> 5;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        ssq0 += __shfl_xor_sync(0xffffffffu, ssq0, off);
-        if constexpr (NREADS >= 2) ssq1 += __shfl_xor_sync(0xffffffffu, ssq1, off);
-    }
-    if (lane == 0) {
-        s_w0[wid] = ssq0;
-        if constexpr (NREADS >= 2) s_w1[wid] = ssq1;
-    }
-    __syncthreads();
-    if (wid == 0) {
-        float t0 = (tid < 6) ? s_w0[tid] : 0.0f;
-        float t1 = (NREADS >= 2 && tid < 6) ? s_w1[tid] : 0.0f;
-        #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
-            t0 += __shfl_xor_sync(0xffffffffu, t0, off);
-            if constexpr (NREADS >= 2) t1 += __shfl_xor_sync(0xffffffffu, t1, off);
-        }
-        if (tid == 0) {
-            s_part[0] = t0;
-            if constexpr (NREADS >= 2) s_part[1] = t1;
-        }
-    }
-    cl.sync();
-    if (tid == 0) {
-        float g0 = 0.0f, g1 = 0.0f;
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const float* peer = cl.map_shared_rank(s_part, r);
-            g0 += peer[0];
-            if constexpr (NREADS >= 2) g1 += peer[1];
-        }
-        s_inv[0] = gdppp::fm_rsqrtf(gdppp::fm_divf(g0, (float)H) + eps);
-        if constexpr (NREADS >= 2) s_inv[1] = gdppp::fm_rsqrtf(gdppp::fm_divf(g1, (float)H) + eps);
-    }
-    __syncthreads();
-    if constexpr (NREADS >= 1) {
-        const float inv0 = s_inv[0];
-        const float2 w01 = ws_bf162_to_f32x2(wreg0.x);
-        const float2 w23 = ws_bf162_to_f32x2(wreg0.y);
-        uint2 ob;
-        ob.x = ws_f32x2_to_bf162(m0.x * inv0 * w01.x, m0.y * inv0 * w01.y);
-        ob.y = ws_f32x2_to_bf162(m0.z * inv0 * w23.x, m0.w * inv0 * w23.y);
-        reinterpret_cast<uint2*>(out0 + (int64_t)t * H)[i] = ob;
-    }
-    if constexpr (NREADS >= 2) {
-        const float inv1 = s_inv[1];
-        const float2 w01 = ws_bf162_to_f32x2(wreg1.x);
-        const float2 w23 = ws_bf162_to_f32x2(wreg1.y);
-        uint2 ob;
-        ob.x = ws_f32x2_to_bf162(m1.x * inv1 * w01.x, m1.y * inv1 * w01.y);
-        ob.y = ws_f32x2_to_bf162(m1.z * inv1 * w23.x, m1.w * inv1 * w23.y);
-        reinterpret_cast<uint2*>(out1 + (int64_t)t * H)[i] = ob;
-    }
-    cl.sync();
-#endif
-}
-
-template <typename... KArgs, typename... Args>
-static inline void launch_c4(void (*kern)(KArgs...), int T, cudaStream_t st, Args... args) {
-    cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = dim3(4, T);
-    cfg.blockDim = dim3(192);
-    cfg.dynamicSmemBytes = 0;
-    cfg.stream = st;
-    cudaLaunchAttribute at[2];
-    at[0].id = cudaLaunchAttributeClusterDimension;
-    at[0].val.clusterDim.x = 4;
-    at[0].val.clusterDim.y = 1;
-    at[0].val.clusterDim.z = 1;
-    int na = 1;
-    if (ncpdl::g_on) {
-        at[na].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        at[na].val.programmaticStreamSerializationAllowed = 1;
-        ++na;
-    }
-    cfg.attrs = at;
-    cfg.numAttrs = na;
-    cudaLaunchKernelEx(&cfg, kern, static_cast<KArgs>(args)...);
-}
-
 void launch_wide_step(float* streams,
                       const __nv_bfloat16* update, const __nv_bfloat16* extra_update,
                       const float* write_param, const float* ret_param, float max_forget,
@@ -1935,24 +1504,6 @@ void launch_wide_step(float* streams,
     if (T <= 0) return;
     const bool dw = (update != nullptr && write_param != nullptr && ret_param != nullptr);
     const int nr = (out0 != nullptr ? 1 : 0) + (out1 != nullptr ? 1 : 0);
-    static const bool use_c4 = [] {
-        if (const char* v = std::getenv("NCX_WIDE_CLUSTER"); v && std::atoi(v) == 0) return false;
-        int dev = 0, maj = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return false;
-        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
-        return maj >= 9;
-    }();
-    if (use_c4 && H == 3072) {
-        if (dw) {
-            if (nr == 2) launch_c4(k_wide_step_c4<2, true>, T, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
-            else if (nr == 1) launch_c4(k_wide_step_c4<1, true>, T, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
-            else launch_c4(k_wide_step_c4<0, true>, T, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
-        } else {
-            if (nr == 2) launch_c4(k_wide_step_c4<2, false>, T, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
-            else if (nr == 1) launch_c4(k_wide_step_c4<1, false>, T, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
-        }
-        return;
-    }
     if (H <= 3072) {
         if (dw) {
             if (nr == 2) ncpdl::launch(k_wide_step_v4<3, 2, true>, dim3(T), dim3(256), 0, st, streams, update, extra_update, write_param, ret_param, max_forget, read_param0, norm_w0, out0, read_param1, norm_w1, out1, H, eps, prebaked);
@@ -1991,8 +1542,8 @@ void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, in
 
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
-                                  int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st) {
-    return dsapp::launch_mqa_prefill_whole_row_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, sm_ver, st);
+                                  int pos_start, int T, int n_heads, cudaStream_t st) {
+    return dsapp::launch_mqa_prefill_whole_row_impl(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, T, n_heads, st);
 }
 
 __global__ void k_logit_hist_topk(const float* __restrict__ logits, int vocab, const float* __restrict__ d_max_val,

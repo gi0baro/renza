@@ -1077,15 +1077,9 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
     if (g_probe) g_probe("g_conv");
     static const char* scan_env = std::getenv("NCX_GDP_SCAN");
     static const int scan_mode = scan_env ? std::atoi(scan_env) : 0;
-    static int s_sm_major[16] = {};
-    if (s_sm_major[dev] == 0) {
-        int maj = 0;
-        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-        s_sm_major[dev] = maj;
-    }
     const size_t per_ch_all_h = (size_t)H * WY_CHUNK_BYTES;
     const int max_sub_ch = (wy_ws && per_ch_all_h > 0) ? (int)(wy_ws_bytes / per_ch_all_h) : 0;
-    if (scan_mode == 0 && s_sm_major[dev] >= 8 && T >= 32 && max_sub_ch >= 4) {
+    if (scan_mode == 0 && T >= 32 && max_sub_ch >= 4) {
         const int n_chunks = (T + 15) / 16;
         for (int ch0 = 0; ch0 < n_chunks; ch0 += max_sub_ch) {
             const int sc = std::min(max_sub_ch, n_chunks - ch0);
@@ -1093,7 +1087,7 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
             k_gdp_wy_prep_c16<<<dim3(sc, H), 128, 0, st>>>(d_fused, A_log, dt_bias, reinterpret_cast<uint8_t*>(wy_ws), t_base, T, H, decay_lower_bound);
             k_gdp_wy_scan_c16<<<dim3(H, 8), 128, 0, st>>>(reinterpret_cast<const uint8_t*>(wy_ws), ssm, d_o, t_base, T, sc, H);
         }
-    } else if ((scan_mode == 0 || scan_mode == 3) && s_sm_major[dev] >= 8) {
+    } else if ((scan_mode == 0 || scan_mode == 3)) {
         k_gdp_scan_tc<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
     } else
     if (scan_mode == 1) {
@@ -1108,21 +1102,21 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
 
 // Fast-math helpers matching nemochonk_core's --use_fast_math PTX for bit-exact verify/commit parity with T=1 decode.
 __device__ __forceinline__ float fm_expf(float x) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
     return __expf(x);
 #else
     return expf(x);
 #endif
 }
 __device__ __forceinline__ float fm_divf(float a, float b) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
     return __fdividef(a, b);
 #else
     return a / b;
 #endif
 }
 __device__ __forceinline__ float fm_rsqrtf(float x) {
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__)
     float r;
     asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
     return r;

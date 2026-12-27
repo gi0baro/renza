@@ -16,8 +16,6 @@
 namespace strata::nemochonk {
 
 // Runtime SM capability query (cached per device): BF16-TC on sm_80+, FP16-TC on sm_70+, FP32-SIMT on sm < 70 (Pascal)
-bool nc_device_has_bf16_tc(int dev_id);
-bool nc_use_fp32_prefill(int dev_id);
 int  nc_device_sm_version(int dev_id);
 
 inline void nc_check_cublas(cublasStatus_t st, const char* where) {
@@ -55,10 +53,6 @@ void nc_wide_write(float* streams, const __nv_bfloat16* update,
 void nc_rmsnorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                      __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream);
 
-void nc_rmsnorm_f32_to_bf16(const float* in, const __nv_bfloat16* w,
-                            __nv_bfloat16* out, int T, int H, float eps, cudaStream_t stream,
-                            uint8_t* out_act_q8 = nullptr);
-
 void nc_layernorm_bf16(const __nv_bfloat16* in, const __nv_bfloat16* w,
                        const __nv_bfloat16* b, __nv_bfloat16* out,
                        int T, int H, float eps, cudaStream_t stream,
@@ -70,14 +64,6 @@ void nc_clamped_relu2_inplace(__nv_bfloat16* x, int64_t n, float clamp_scale, cu
 void nc_add_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
                  __nv_bfloat16* out, int64_t n, cudaStream_t stream);
 
-void nc_add_f32(float* dst, const float* src, int64_t n, cudaStream_t stream);
-
-void nc_bf16_to_f32(const __nv_bfloat16* in, float* out, int64_t n, cudaStream_t stream,
-                    uint8_t* out_act_q8 = nullptr, int K_per_tok = 0);
-
-void nc_concat_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b,
-                    __nv_bfloat16* out, int T, int H, cudaStream_t stream);
-
 // Deinterleave fused [T, N_total] into contiguous output buffers (used for T>1 prefill; T=1 is zero-copy!)
 void nc_split_6_bf16(const __nv_bfloat16* fused,
                      __nv_bfloat16* o0, int d0,
@@ -88,100 +74,20 @@ void nc_split_6_bf16(const __nv_bfloat16* fused,
                      __nv_bfloat16* o5, int d5,
                      int T, cudaStream_t stream);
 
-void nc_split_5_bf16(const __nv_bfloat16* fused,
-                     __nv_bfloat16* o0, int d0,
-                     __nv_bfloat16* o1, int d1,
-                     __nv_bfloat16* o2, int d2,
-                     __nv_bfloat16* o3, int d3,
-                     __nv_bfloat16* o4, int d4,
-                     int T, cudaStream_t stream);
-
-void nc_split_4_bf16(const __nv_bfloat16* fused,
-                     __nv_bfloat16* o0, int d0,
-                     __nv_bfloat16* o1, int d1,
-                     __nv_bfloat16* o2, int d2,
-                     __nv_bfloat16* o3, int d3,
-                     int T, cudaStream_t stream);
-
-void nc_split_2_bf16(const __nv_bfloat16* fused,
-                     __nv_bfloat16* o0, int d0,
-                     __nv_bfloat16* o1, int d1,
-                     int T, cudaStream_t stream);
-
 // ---- BF16 Linear Projections (Vectorized GEMV for M<=4, cuBLAS BF16-TC on sm_80+ / FP16-TC on sm_75 for M>4) ----
 void nc_bf16_linear(cublasHandle_t handle,
                     const __nv_bfloat16* A, const __nv_bfloat16* W,
-                    __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream,
-                    __nv_bfloat16* sm75_scratch = nullptr);
+                    __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream);
 
 void nc_bf16_linear_f32(cublasHandle_t handle,
                         const __nv_bfloat16* A, const __nv_bfloat16* W,
-                        float* C, int M, int N, int K, cudaStream_t stream,
-                        __nv_bfloat16* sm75_scratch = nullptr);
-
-// Unified dense linear weight: supports BF16, FP8-E4M3 block-32, F16, F32, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K
-struct NcLinearWeight {
-    NcQuantType    qtype  = NcQuantType::BF16;
-    __nv_bfloat16* bf16   = nullptr;      // [N, K] BF16 when qtype == BF16
-    union {
-        uint8_t*   raw    = nullptr;      // [N, row_bytes] for FP8_B32 / F16 / F32 / Q*_K / Q8_0
-        uint8_t*   fp8;                   // alias for FP8_B32 callers
-    };
-    uint8_t*       e8m0   = nullptr;      // [N, K/32] UE8M0 block scales when qtype == FP8_B32
-    int            N      = 0;
-    int            K      = 0;
-    bool           is_fp8 = false;        // kept in sync with qtype == FP8_B32 for unit tests
-};
-
-// Dispatch ANY NcLinearWeight type (optional pre-quantized Q8_1 activation image A_act_img + scratch act_scratch)
-void nc_linear(cublasHandle_t handle,
-               const __nv_bfloat16* A, const NcLinearWeight& W,
-               __nv_bfloat16* C, int M,
-               __nv_bfloat16* scratch, cudaStream_t stream,
-               const uint8_t* A_act_img = nullptr, uint8_t* act_scratch = nullptr,
-               size_t scratch_elems = 0);
-
-void nc_linear_f32(cublasHandle_t handle,
-                   const __nv_bfloat16* A, const NcLinearWeight& W,
-                   float* C, int M,
-                   __nv_bfloat16* scratch, cudaStream_t stream,
-                   const uint8_t* A_act_img = nullptr, uint8_t* act_scratch = nullptr,
-                   size_t scratch_elems = 0);
-
-bool nc_can_cache_linear_bf16(const NcLinearWeight& W);
-void nc_cache_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cudaStream_t stream);
+                        float* C, int M, int N, int K, cudaStream_t stream);
 
 // ---- K-Quant DP4A / Prefill Dequant / MoE K-Quant CUDA API (nc_kquant_kernels.cu) ----
 void nc_quant_bf16_to_act_img(const __nv_bfloat16* x, uint8_t* act_img,
                               int M, int K, cudaStream_t stream);
 
-void nc_dequant_to_bf16(NcQuantType qt, const uint8_t* src, __nv_bfloat16* dst,
-                        int64_t total_elems, cudaStream_t stream);
-
-void nc_dequant_to_f16(NcQuantType qt, const uint8_t* src, __half* dst,
-                       int64_t total_elems, cudaStream_t stream);
-
-void nc_dequant_to_f32(NcQuantType qt, const uint8_t* src, float* dst,
-                       int64_t total_elems, cudaStream_t stream);
-
-void nc_kquant_linear(cublasHandle_t handle,
-                      const __nv_bfloat16* A, const uint8_t* A_act_img,
-                      const NcLinearWeight& W, __nv_bfloat16* C, int M,
-                      __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
-                      cudaStream_t stream, size_t scratch_elems = 0);
-
-void nc_kquant_linear_f32(cublasHandle_t handle,
-                          const __nv_bfloat16* A, const uint8_t* A_act_img,
-                          const NcLinearWeight& W, float* C, int M,
-                          __nv_bfloat16* deq_scratch, uint8_t* act_scratch,
-                          cudaStream_t stream, size_t scratch_elems = 0);
-
 // ---- GDP (Gated Delta Product, num_householder=3, conv_k=4, mamba2 output gate) ----
-void nc_gdp_conv1d_silu(const __nv_bfloat16* in, __nv_bfloat16* out,
-                        __nv_bfloat16* conv_state, const __nv_bfloat16* conv_w,
-                        int T, int C, cudaStream_t stream,
-                        __nv_bfloat16* conv_hist = nullptr);
-
 void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st, const __nv_bfloat16* q_w, int dq,
                             const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st, const __nv_bfloat16* k_w, int dk,
                             const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv,
@@ -274,115 +180,8 @@ void nc_moe_router_topk(const float* router_logits, const float* router_biases,
                         int T, int E, int K, float routed_scale,
                         bool bias_in_score_space, cudaStream_t stream);
 
-void nc_mxfp4_experts_gpu_batched(
-    const __nv_bfloat16* latent_in,
-    const uint8_t* const* d_w1_ptrs,
-    const uint8_t* const* d_s1_ptrs,
-    const uint8_t* const* d_w2_ptrs,
-    const uint8_t* const* d_s2_ptrs,
-    const int32_t* d_tok_idx,
-    const float* d_weights,
-    __nv_bfloat16* inter_scratch,
-    float* latent_accum,
-    int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream);
-
-struct GpuExpertGroup {
-    const uint8_t* w1_packed;
-    const uint8_t* w1_scale;
-    const uint8_t* w2_packed;
-    const uint8_t* w2_scale;
-    int32_t tok_offset;
-    int32_t count;        // 1..8 tokens in this group
-};
-
-void nc_mxfp4_w1_act_grouped(
-    const __nv_bfloat16* latent_in,
-    const GpuExpertGroup* d_groups, int n_groups,
-    const int32_t* d_group_tok_ids,
-    __nv_bfloat16* inter_out,
-    int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream);
-
-void nc_mxfp4_experts_gpu_grouped(
-    const __nv_bfloat16* latent_in,
-    const GpuExpertGroup* d_groups, int n_groups,
-    const int32_t* d_group_tok_ids,
-    const float* d_group_weights,
-    __nv_bfloat16* inter_scratch,
-    float* latent_accum,
-    int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, bool use_tc = false);
-
-void nc_kquant_experts_gpu_batched(
-    NcQuantType w1_qt, NcQuantType w2_qt,
-    const __nv_bfloat16* latent_in, int n_tokens,
-    const uint8_t* const* d_w1_ptrs,
-    const uint8_t* const* d_w2_ptrs,
-    const int32_t* d_tok_idx,
-    const float* d_weights,
-    __nv_bfloat16* inter_scratch,
-    uint8_t* latent_act_scratch,
-    uint8_t* inter_act_scratch,
-    float* latent_accum,
-    int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream,
-    const uint8_t* latent_act_pre = nullptr);
-
-void nc_kquant_experts_gpu_grouped(
-    NcQuantType w1_qt, NcQuantType w2_qt,
-    const __nv_bfloat16* latent_in, int n_tokens,
-    const GpuExpertGroup* d_groups, int n_groups, int total_tasks,
-    const int32_t* d_group_tok_ids,
-    const float* d_group_weights,
-    __nv_bfloat16* inter_scratch,
-    uint8_t* latent_act_scratch,
-    uint8_t* grouped_latent_scratch,
-    uint8_t* inter_act_scratch,
-    float* latent_accum,
-    int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream);
-
-// ---- Native CUDA Strata S_K (S4_K / S3_K / S2_K) fwht64 + Q8_1_G64 + DP4A GEMV ----
-struct NcBlockQ8_1_G64 {
-    int8_t qs[64];
-    float d;
-    float s;
-};
-
-void nc_fwht64_quant_q8_1_gpu(const float* x, NcBlockQ8_1_G64* out, int T, int K, cudaStream_t stream);
-
-void nc_sk_gemv_gpu(const uint8_t* weights, int sk_bits,
-                    const NcBlockQ8_1_G64* x_q8, float* out,
-                    int nrows, int ncols, cudaStream_t stream);
-
 // Fast GPU argmax for greedy decoding
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
-void nc_sample_gumbel_f32(const float* logits, int V, float temp, float min_p, uint64_t seed,
-                          int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
-void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,
-                          float* d_max_val, int32_t* d_cand_cnt,
-                          float* d_cand_val, int32_t* d_cand_id, int max_cands,
-                          cudaStream_t stream);
-
-// Asymmetric Peer Experts direct hardware signaling (mapped portable host flags, zero host sync)
-void nc_peer_copy_and_signal(const float* src, float* dst_mapped, int n_floats,
-                             int* d_blocks_finished, uint32_t* d_flag_dev, uint32_t val,
-                             cudaStream_t stream);
-
-// MTP verify rollback: every descriptor copies `bytes` from `hist + accepted * bytes` to `dst` (one launch per GPU
-// instead of four cudaMemcpyAsync per GDP block). Byte-exact.
-struct NcRollbackDesc {
-    void* dst;
-    const void* hist;
-    unsigned long long bytes;
-};
-void nc_rollback_copy(const NcRollbackDesc* d_desc, int n_desc, int accepted, size_t max_bytes, cudaStream_t stream);
-
-void nc_wait_flag_ge(const volatile uint32_t* d_flag_dev, uint32_t want_val, cudaStream_t stream,
-                     const volatile uint32_t* d_abort_dev = nullptr,
-                     uint64_t timeout_ns = 5000000000ULL,
-                     uint32_t* d_timed_out = nullptr);
-
 // sp-trunk: fused T == 1 kernels of the MoE routed branch (nc_trunk_fused.inc); bit-identical to the unfused chains
 void nc_route_down_fused(const float* streams, const float* read_param, const __nv_bfloat16* norm_w, const __nv_bfloat16* Wg, const __nv_bfloat16* Wd,
                          float* router, __nv_bfloat16* latent, int NG, int ND, float eps, cudaStream_t stream);

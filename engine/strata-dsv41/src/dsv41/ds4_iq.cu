@@ -887,7 +887,6 @@ __device__ __forceinline__ void store_w8_half(__half* dst, const float* w8) {
 
 template <int T, bool GATE_UP>
 __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     namespace wm = nvcuda::wmma;
     struct Tiles {
         __half x[BM][kLdT], wg[BN][kLdT], wu[GATE_UP ? BN : 1][kLdT];
@@ -1001,9 +1000,6 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
         }
         __syncwarp();
     }
-#else
-    (void) a;
-#endif
 }
 
 // ---------------------------------------------------------------- sm_80+ PTX MMA Tensor Core expert prefill
@@ -1060,9 +1056,7 @@ constexpr size_t mma_tab_bytes() {
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-#if (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 870 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
 constexpr bool kMmaHalfAcc = true;
-#endif
 
 // Disjoint, complete per-expert row partition shared identically by BM128 / BM96 / BM64 / BM32 kernels:
 //   [lo, lo+n128)                       -> BM128
@@ -3056,12 +3050,7 @@ __global__ void __launch_bounds__(kThreads) light_kernel_rows(const SetArgs a, c
         }
 }
 
-// Strict per-architecture CUDA tuning table:
-// BW_BIG (sm_120 >=128 SMs: RTX PRO 6000 / 5090) != BW_SMALL (sm_120 <128 SMs: 5070 Ti / 5060 Ti)
-// != GB10 (sm_121 UMA: DGX Spark) != HOPPER (sm_90) != ADA (sm_89) != AMPERE (sm_80/86)
-// != TURING (sm_75) != VOLTA (sm_70) != PASCAL (sm_61).
 struct IqArchTune {
-    int sm = 0;
     int sms = 0;
     bool use_tc = false;         // FP16 WMMA Tensor Core set_tc_kernel enabled (sm_70+)
     bool wmma_dense = false;     // use cleanroom WMMA FP16->FP32 GEMM for dense prefill (GB10 sm_121 under CUDA 12.x)
@@ -3078,62 +3067,13 @@ const IqArchTune& iq_arch_tune() {
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 16) dev = 0;
     if (ready[dev].load(std::memory_order_acquire) == 0) {
-        int maj = 0, min = 0, sms = 0;
-        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
+        int sms = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        const int sm = maj * 10 + min;
         const char* no_tc = std::getenv("STRATA_DS4_NO_TC");
         const bool allow_tc = !(no_tc != nullptr && no_tc[0] == '1');
         IqArchTune t;
-        t.sm = sm;
         t.sms = sms;
-        if (sm == 121) {
-            // DGX Spark GB10 (sm_121 UMA): CUDA 12.x libcublas lacks native sm_121 TC SASS (~9.8 TFLOPS fallback),
-            // whereas PTX-JIT'd WMMA hits 36-50+ TFLOPS (3.7x+ faster). Keep fat_rows=0 (WMMA tiles beat cuBLAS).
-            t.use_tc = allow_tc;
-#ifdef CUDART_VERSION
-            t.wmma_dense = allow_tc && (CUDART_VERSION < 13000);
-#else
-            t.wmma_dense = false;
-#endif
-            t.fp32_dense = false;
-            t.fat_rows_def = 0;
-            t.cta_per_sm_cap = 0;
-            t.light_max_rows = 16;
-        } else if (sm == 120 && sms >= 128) {
-            // BW_BIG (RTX PRO 6000 188 SMs / RTX 5090 170 SMs): native sm_120 cuBLAS TC + fat_rows=64 for busy experts.
-            t.use_tc = allow_tc;
-            t.wmma_dense = false;
-            t.fp32_dense = false;
-            t.fat_rows_def = 64;
-            t.cta_per_sm_cap = 0;
-            t.light_max_rows = 16;
-        } else if (sm == 120) {
-            // BW_SMALL (RTX 5070 Ti / 5060 Ti): narrower bus, keep conservative fat_rows=0 to preserve expert VRAM.
-            t.use_tc = allow_tc;
-            t.wmma_dense = false;
-            t.fp32_dense = false;
-            t.fat_rows_def = 0;
-            t.cta_per_sm_cap = 0;
-            t.light_max_rows = 16;
-        } else if (sm == 90 || sm == 100) {
-            // Hopper (H100/H200) / Blackwell DC (B100/B200)
-            t.use_tc = allow_tc;
-            t.wmma_dense = false;
-            t.fp32_dense = false;
-            t.fat_rows_def = 64;
-            t.cta_per_sm_cap = 0;
-            t.light_max_rows = 16;
-        } else if (sm == 89) {
-            // Ada Lovelace (RTX 4090 / L40S): 72 MB L2, 128 SMs
-            t.use_tc = allow_tc;
-            t.wmma_dense = false;
-            t.fp32_dense = false;
-            t.fat_rows_def = 0;
-            t.cta_per_sm_cap = 0;
-            t.light_max_rows = 16;
-        } else if (sm == 86 || sm == 87) {
+        {
             // Ampere consumer (RTX 3090 / 3060): 6 MB L2, 100 KB SMEM.
             // Fused sm_80+ PTX MMA (set_mma_bm128/96/64/32) hits 70-83 TFLOPS vs cuBLAS fat_rows 33-55 TFLOPS (keep fat_rows=0),
             // beats light_kernel_rows<16> by 2.0-3.5x on 9..16 rows for Q1_0/IQ1_S/IQ1_M (light_max_rows=8), and
@@ -3144,48 +3084,6 @@ const IqArchTune& iq_arch_tune() {
             t.fat_rows_def = 0;
             t.cta_per_sm_cap = 0;
             t.light_max_rows = 8;
-        } else if (sm == 80) {
-            // Ampere DC (A100)
-            t.use_tc = allow_tc;
-            t.wmma_dense = false;
-            t.fp32_dense = false;
-            t.fat_rows_def = 0;
-            t.cta_per_sm_cap = 0;
-            t.light_max_rows = 16;
-        } else if (sm == 75) {
-            // Turing (RTX 20xx / T4)
-            t.use_tc = allow_tc;
-            t.wmma_dense = false;
-            t.fp32_dense = false;
-            t.fat_rows_def = 0;
-            t.cta_per_sm_cap = 0;
-            t.light_max_rows = 16;
-        } else if (sm == 70 || sm == 72) {
-            // Volta (Tesla V100): FP16 WMMA Tensor Cores, 96 KB SMEM, 80 SMs.
-            // Busy experts (fat_rows=64) route high-row experts via FP16 cuBLAS TC (+23.6% 32K prefill: 684 -> 845 tok/s).
-            t.use_tc = allow_tc;
-            t.wmma_dense = false;
-            t.fp32_dense = false;
-            t.fat_rows_def = 64;
-            t.cta_per_sm_cap = 0;
-            t.light_max_rows = 16;
-        } else if (sm == 60 || sm == 61 || sm == 62) {
-            // Pascal (GTX 1080 Ti / TITAN Xp / Tesla P40 / P100):
-            // No Tensor Cores (F32 FMA set_kernel + FP32 cublasSgemm prefill), native __dp4a on sm_61, 48 KB SMEM.
-            t.use_tc = false;
-            t.wmma_dense = false;
-            t.fp32_dense = true;
-            t.fat_rows_def = 0;
-            t.cta_per_sm_cap = 0;
-            t.light_max_rows = 16;
-        } else {
-            // Unknown future or legacy sm
-            t.use_tc = (maj >= 7) && allow_tc;
-            t.wmma_dense = false;
-            t.fp32_dense = (maj > 0 && maj < 7);
-            t.fat_rows_def = 0;
-            t.cta_per_sm_cap = 0;
-            t.light_max_rows = 16;
         }
         cache[dev] = t;
         ready[dev].store(1, std::memory_order_release);
@@ -3274,13 +3172,12 @@ void dn_ne(const Args& a, int groups, int ne, cudaStream_t s) {
     else if (ne <= 8) launch_dn<T, 8>(a, groups, s);
     else launch_dn<T, 16>(a, groups, s);
 }
-#include "ds4_iq_hip.inc"
 template <int T, bool GU>
 void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
     if (tc_ok()) {
         const uint16_t* x16_src = GU ? a.xf16 : a.xh;
         const bool x16_vec = x16_src != nullptr && (((uintptr_t) x16_src & 15u) == 0u) && ((a.ldx & 7) == 0);
-        if (x16_vec && iq_arch_tune().sm >= 80 && (GU || (a.n_embd % 128 == 0))) {
+        if (x16_vec && (GU || (a.n_embd % 128 == 0))) {
             launch_set_mma<T, GU>(a, s);
             return;
         }
@@ -3541,7 +3438,6 @@ __global__ void __launch_bounds__(kThreads) wmma_gemm_f16_f32_kernel(
     const uint16_t* __restrict__ x16, int ldx,
     float* __restrict__ y, int ldy,
     int rows, int nc, int K, float beta) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     namespace wm = nvcuda::wmma;
     constexpr int kBM = 64;
     constexpr int kBN = 128;
@@ -3642,10 +3538,6 @@ __global__ void __launch_bounds__(kThreads) wmma_gemm_f16_f32_kernel(
             *dst = (beta == 0.0f) ? v : fmaf(beta, *dst, v);
         }
     }
-#else
-    (void) w16; (void) ldw; (void) x16; (void) ldx; (void) y; (void) ldy;
-    (void) rows; (void) nc; (void) K; (void) beta;
-#endif
 }
 
 // Cleanroom sm_80+ PTX MMA dense FP16->FP32 GEMM: y[r][c] = sum_k x16[r][k] * w16[c][k] (+ beta * y[r][c]).
@@ -4063,16 +3955,12 @@ __global__ void __launch_bounds__(kThreads) dq_rows_kernel(const uint8_t* __rest
 // pack, 26% on UD-IQ1_S, where its Q6_K matrices also overflowed the staging buffer), so a gfx11 device no longer defaults to it - it
 // was picked there for speed (4K prompt 79.5 -> 88.5 tok/s) - and DS4_DEFAULTS=026 does not reach it there either.  DS4_DQ_OLD=1 still
 // forces it, and only for the types its staging serves (dq_old_ok); anywhere else DS4_DQ_OLD=0 forces kernel2 and DS4_DEFAULTS=026 /
-// DS4_DQ_OLD=1 keep 0.2.6's kernel.  The detection is the device's gcnArchName (HIP only; a CUDA build has no gfx11).
-static bool dq_device_is_gfx11() {
-    return false;
-}
+// DS4_DQ_OLD=1 keep 0.2.6's kernel.
 static bool dq_use_old_kernel() {
     const char* dq_env = std::getenv("DS4_DQ_OLD");
     const int env = dq_env != nullptr && *dq_env != '\0' ? (std::atoi(dq_env) != 0 ? 1 : 0) : -1;
-    if (dq_device_is_gfx11()) return env == 1;
     const bool v026 = strata::ds4::defaults_026();   // DS4_DEFAULTS=026: 0.2.6's row-per-lane dequantizer (the same values, bit for bit)
-    return strata::ds4::dq_old_default(env, false, v026);
+    return strata::ds4::dq_old_default(env, v026);
 }
 
 bool dequant_rows(int type, const void* raw, size_t ld, int k, int n, uint16_t* dst, bool bf16, cudaStream_t s) {
@@ -4213,20 +4101,12 @@ bool light_down(const SetArgs& a, cudaStream_t s) {
     return light_set(a, false, s);
 }
 
-bool hipk_force(int mode) {
-    (void) mode;
-    return false;
-}
-long long hipk_launches() {
-    return -1;
-}
-
 bool set_gate_up(const SetArgs& a, cudaStream_t s) {
     if (is_tq(a.tg)) return tq::set_gate_up(a, s);
     if (a.n_embd % 256 != 0 || a.n_ff % BN != 0) return false;
     SetArgs t = a;
     const bool fast_t = (a.tg == kQ1_0 || a.tg == kIQ1_S || a.tg == kIQ1_M);
-    const bool use_fast_mma = fast_t && tc_ok() && iq_arch_tune().sm >= 80 && a.xf16 != nullptr &&
+    const bool use_fast_mma = fast_t && tc_ok() && a.xf16 != nullptr &&
                               (((uintptr_t) a.xf16 & 15u) == 0u) && ((a.ldx & 7) == 0);
     const int ml = use_fast_mma ? iq_arch_tune().light_max_rows : kLightRows;
     if (a.n_exp <= kLightMaxExp && light_on() && a.n_ff % 256 == 0 && light_set(a, true, s, ml)) {
@@ -4245,7 +4125,7 @@ bool set_down(const SetArgs& a, cudaStream_t s) {
     if (a.n_ff % 256 != 0 || a.n_embd % BN != 0) return false;
     SetArgs t = a;
     const bool fast_t = (a.td == kQ1_0 || a.td == kIQ1_S || a.td == kIQ1_M);
-    const bool use_fast_mma = fast_t && tc_ok() && iq_arch_tune().sm >= 80 && a.xh != nullptr &&
+    const bool use_fast_mma = fast_t && tc_ok() && a.xh != nullptr &&
                               (((uintptr_t) a.xh & 15u) == 0u) && ((a.ldx & 7) == 0) && (a.n_embd % 128 == 0);
     const int ml = use_fast_mma ? iq_arch_tune().light_max_rows : kLightRows;
     if (a.n_exp <= kLightMaxExp && light_on() && a.n_embd % 256 == 0 && light_set(a, false, s, ml)) {
@@ -4389,18 +4269,13 @@ int default_fat_rows() {
     return iq_arch_tune().fat_rows_def;
 }
 
-bool device_is_gb10() {
-    return iq_arch_tune().sm == 121;
-}
-
 bool gemm_f16_f32_wmma(const uint16_t* w16, int ldw, const uint16_t* x16, int ldx,
                        float* y, int ldy, int rows, int nc, int k, float beta, cudaStream_t s) {
     if (!tc_ok() || rows <= 0 || nc <= 0 || k <= 0 || (k % 32) != 0 || (ldw % 8) != 0 || (ldx % 8) != 0 ||
         ((uintptr_t) w16 & 15u) != 0 || ((uintptr_t) x16 & 15u) != 0)
         return false;
     const IqArchTune& tune = iq_arch_tune();
-    const int sm = tune.sm;
-    if (sm >= 80) {
+    {
         const int sms = std::max(1, tune.sms);
         const int gm128 = (rows + 127) / 128;
         const int gm64  = (rows + 63) / 64;
@@ -4412,7 +4287,7 @@ bool gemm_f16_f32_wmma(const uint16_t* w16, int ldw, const uint16_t* x16, int ld
             const int sk = std::min(4, (2 * sms) / std::max(1, ctas64));
             const size_t part_bytes = (size_t) sk * (size_t) rows * (size_t) nc * sizeof(float);
             if (sk >= 2 && (k / (32 * sk)) >= 8 && part_bytes <= (8u << 20) &&
-                ((sm != 86 && sm != 87) || (ctas64 * sk >= sms / 2))) {
+                ((ctas64 * sk >= sms / 2))) {
                 if (float* part = dense_sk_buf(s, part_bytes)) {
                     constexpr size_t smem64 = 3u * (64u + 128u) * 32u * sizeof(__half);   // 36 KiB
                     configure_mma_smem<mma_gemm_f16_f32_kernel<64, 128, true>, true>(smem64);
@@ -4428,7 +4303,7 @@ bool gemm_f16_f32_wmma(const uint16_t* w16, int ldw, const uint16_t* x16, int ld
             }
         }
         // Ultra-tiny grids where even sk=4 cannot half-fill the SMs (e.g. 256x192x4096): fall back cleanly to cuBLAS.
-        if ((sm == 86 || sm == 87) && ctas64 < sms / 2 && k >= 1024) return false;
+        if (ctas64 < sms / 2 && k >= 1024) return false;
         if (k >= 512 && ctas64 >= 16) {
             if (rows >= 1024 && nc >= 4096 && k >= 2048) {
                 constexpr size_t smem128 = 3u * (128u + 128u) * 32u * sizeof(__half);   // 48 KiB

@@ -28,13 +28,6 @@
 
 namespace strata::ds4::os {
 
-/// Windows sleeps in 15.6 ms ticks unless a process asks for finer ones: the CPU lane's service thread naps (sleep_for 20 us)
-/// between tokens, and the device's first wait of the next token then waits out the tick.  1 ms for the process's life
-/// (Project Maya #358).  Off by default (owner PC, shipped profile, 3 pairs: not faster in every pair); DS4_TIMER_MS=1 turns it on.
-/// Elsewhere nothing.
-inline void fine_timer() {
-}
-
 using fd_t = intptr_t;
 constexpr fd_t kBadFd = -1;
 
@@ -72,25 +65,6 @@ inline bool pread_direct(fd_t f, void* dst, uint64_t n, uint64_t off) {
     }
     return got >= want;
 }
-/// Windows: the file opened for overlapped unbuffered random reads (FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED |
-/// FILE_FLAG_RANDOM_ACCESS), for a file no view of this process maps - unbuffered reads of a mapped file take a slow
-/// path there (open_direct); kBadFd elsewhere.
-inline fd_t open_unbuffered(const std::string& path) {
-    (void) path;
-    return kBadFd;
-}
-/// File opened for overlapped random buffered reads (Windows: FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS so
-/// arbitrary Engram batches fly to the drive in parallel without sequential read-ahead thrashing; POSIX: O_RDONLY).
-inline fd_t open_overlapped_random(const std::string& path) {
-    const int fd = ::open(path.c_str(), O_RDONLY);
-    return fd < 0 ? kBadFd : (fd_t) fd;
-}
-/// [off, off + n) through open_unbuffered's handle into buf, kDirectAlign-aligned and at least direct_span(off, n)
-/// bytes: the bytes land at buf + off % kDirectAlign.  Safe on overlapped handles (including handles bound to an IOCP).
-inline bool pread_unbuffered(fd_t f, void* buf, uint64_t n, uint64_t off) {
-    (void) f, (void) buf, (void) n, (void) off;
-    return false;
-}
 /// The same file opened for reads from many threads at once (Windows runs the reads of a synchronous handle one at a
 /// time, so an overlapped one; Linux: a plain descriptor, pread is concurrent anyway)
 inline fd_t open_par(const std::string& path) {
@@ -106,11 +80,6 @@ inline bool pread_par(fd_t f, void* dst, uint64_t n, uint64_t off) {
         p += r, off += (uint64_t) r, n -= (uint64_t) r;
     }
     return true;
-}
-/// `from` renamed to `to`, replacing `to` if it exists (rename(2) does; Windows' rename fails on an existing file, so
-/// MoveFileExW with MOVEFILE_REPLACE_EXISTING)
-inline bool replace_file(const std::string& from, const std::string& to) {
-    return std::rename(from.c_str(), to.c_str()) == 0;
 }
 inline void close_fd(fd_t f) {
     if (f == kBadFd) return;
@@ -136,76 +105,6 @@ inline bool pread_full(fd_t f, void* dst, uint64_t n, uint64_t off) {
     return true;
 }
 
-/// One read request inside a parallel overlapped batch (`OverlappedBatchIO::execute` / `pread_batch_overlapped`).
-struct BatchReadReq {
-    fd_t fd = kBadFd;         // handle opened with open_overlapped_random / open_unbuffered (Windows) or open_ro
-    uint64_t off = 0;         // byte offset in file
-    uint32_t len = 0;         // exact bytes to read into dst
-    void* dst = nullptr;      // destination buffer
-    bool unbuffered = false;  // true if fd has FILE_FLAG_NO_BUFFERING (reads via 4 KiB-aligned slab)
-    uint32_t tag = 0;         // caller-owned metadata, untouched by the engine
-    uint8_t ok = 0;           // output: 1 if all `len` bytes were read, 0 on failure
-};
-
-/// Zero-allocation reusable parallel overlapped batch reader backed by a Windows I/O Completion Port (IOCP).
-/// Supports arbitrary batch sizes (including > MAXIMUM_WAIT_OBJECTS = 64) via sliding-window pipelining and
-/// batched `GetQueuedCompletionStatusEx` reaping, handling both buffered and 4 KiB-aligned unbuffered reads.
-/// Not thread-safe per instance: keep one instance per worker thread alongside that thread's file handles.
-class OverlappedBatchIO {
-public:
-    static constexpr uint32_t kDefaultMaxInFlight = 128;
-    static constexpr uint32_t kSlabBytes = 4 * (uint32_t) kDirectAlign;   // 16 KiB per in-flight slot
-
-    explicit OverlappedBatchIO(uint32_t max_in_flight = kDefaultMaxInFlight) {
-        (void) max_in_flight;
-    }
-    ~OverlappedBatchIO() {
-    }
-    OverlappedBatchIO(const OverlappedBatchIO&) = delete;
-    OverlappedBatchIO& operator=(const OverlappedBatchIO&) = delete;
-
-    /// Call before closing an `fd` that was passed to `execute()` so OS handle-value reuse cannot confuse tracking.
-    void unbind(fd_t fd) {
-        (void) fd;
-    }
-    /// Clear all tracked handles (call before closing a worker's handles).
-    void reset_handles() {
-    }
-
-    /// Execute `count` read requests in parallel. Sets `reqs[i].ok` to 1 on full read, 0 on failure.
-    /// Returns the number of requests that succeeded.
-    size_t execute(BatchReadReq* reqs, size_t count) {
-        if (count == 0) return 0;
-        for (size_t i = 0; i < count; ++i) reqs[i].ok = 0;
-        return execute_fallback(reqs, count);
-    }
-
-private:
-    static size_t execute_fallback(BatchReadReq* reqs, size_t count) {
-        size_t ok_count = 0;
-        for (size_t i = 0; i < count; ++i) {
-            BatchReadReq& r = reqs[i];
-            if (r.len == 0) {
-                r.ok = 1;
-                ++ok_count;
-                continue;
-            }
-            if (r.fd == kBadFd || r.dst == nullptr) continue;
-            const bool ok = pread_full(r.fd, r.dst, r.len, r.off);
-            if (ok) {
-                r.ok = 1;
-                ++ok_count;
-            }
-        }
-        return ok_count;
-    }
-
-};
-
-/// Execute a batch of overlapped reads through a reusable `OverlappedBatchIO` engine.
-inline size_t pread_batch_overlapped(OverlappedBatchIO& io, BatchReadReq* reqs, size_t count) {
-    return io.execute(reqs, count);
-}
 /// The whole file mapped read-only (nullptr: it could not be).
 inline void* map_ro(fd_t f, uint64_t bytes) {
     if (bytes == 0) return nullptr;
@@ -337,8 +236,6 @@ inline void* anon_alloc(size_t bytes, int node, int nodes) {
                s.find("[defer+madvise]") == std::string::npos;
     }();
     if (thp_madvise_ok) madvise(m, bytes, MADV_HUGEPAGE);
-#elif defined(MADV_HUGEPAGE)
-    madvise(m, bytes, MADV_HUGEPAGE);
 #endif
     if (node >= 0 && nodes > 1) {
         unsigned long mask[4] = {0, 0, 0, 0};
@@ -346,24 +243,6 @@ inline void* anon_alloc(size_t bytes, int node, int nodes) {
         syscall(SYS_mbind, m, bytes, 2 /* MPOL_BIND */, mask, 256, 0);
     }
     return m;
-}
-/// An address range of `bytes` reserved (no memory behind it yet), and pieces of it made real: the store's arena is one range so a
-/// kernel can tell its pointers by [lo, hi).  nullptr: it could not be had.
-inline void* range_reserve(size_t bytes) {
-    void* m = ::mmap(nullptr, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    return m == MAP_FAILED ? nullptr : m;
-}
-inline bool range_commit(void* p, size_t bytes) {
-    return ::mprotect(p, bytes, PROT_READ | PROT_WRITE) == 0;
-}
-/// A committed piece of a reserved range given back to the system (its address range stays reserved)
-inline void range_decommit(void* p, size_t bytes) {
-    ::madvise(p, bytes, MADV_DONTNEED);
-    ::mprotect(p, bytes, PROT_NONE);
-}
-inline void range_release(void* p, size_t bytes) {
-    if (p == nullptr) return;
-    ::munmap(p, bytes);
 }
 inline void anon_free(void* p, size_t bytes) {
     if (p == nullptr) return;

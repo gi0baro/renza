@@ -37,8 +37,6 @@ __global__ void __launch_bounds__(256) k_gemv_q8dm(const int8_t* __restrict__ q,
             e[c] = sr[base >> 6];
         }
     }
-    ncpdl::trigger();
-    ncpdl::wait();  // PDL: the weight words above are requested before the previous kernel has finished; x below is its output
     for (int it = warp; it < MT * NCH; it += 8) {
         const int m = it / NCH, ch = it % NCH;
         if (m >= M) continue;
@@ -117,8 +115,6 @@ static void launch_dm_k(const int8_t* q, const float* sc, const __nv_bfloat16* x
 template <bool ACT, bool X16 = true>
 __global__ void __launch_bounds__(32) k_dm_prep(const __nv_bfloat16* __restrict__ x, int K, int fwht, float clamp_scale, int8_t* __restrict__ xh, int8_t* __restrict__ xl,
                                                  float* __restrict__ xsc) {
-    ncpdl::trigger();
-    ncpdl::wait();
     const int ch = blockIdx.x, m = blockIdx.y, lane = threadIdx.x;
     float v[4];
     const __nv_bfloat16* xr = x + (size_t)m * K + ch * 128 + lane * 4;
@@ -154,8 +150,6 @@ __global__ void __launch_bounds__(256) k_gemv_q8dg(const int8_t* __restrict__ q,
             e[c] = sr[base >> 6];
         }
     }
-    ncpdl::trigger();
-    ncpdl::wait();  // PDL: the planes are written by k_dm_prep just before
     if (row >= N) return;
     float acc[MT];
     #pragma unroll
@@ -198,8 +192,6 @@ template <int MT, bool X16, typename OutT>
 __global__ void __launch_bounds__(256) k_gemv_q8dg_gen(const int8_t* __restrict__ q, const float* __restrict__ sc,
                                                        const int8_t* __restrict__ xh, const int8_t* __restrict__ xl,
                                                        const float* __restrict__ xsc, int M, int N, int K, OutT* __restrict__ y) {
-    ncpdl::trigger();
-    ncpdl::wait();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + warp;
     if (row >= N) return;

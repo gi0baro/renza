@@ -26,15 +26,9 @@ target_include_directories(renza_ncx_zstd PUBLIC ${zd} ${zd}/common ${zd}/decomp
 target_compile_definitions(renza_ncx_zstd PRIVATE ZSTD_DISABLE_ASM=1)
 
 set(avx2_sources ${ncx}/ncx_cpu_expert_avx2.cpp ${ncx}/ncx_cpu_expert_avx2q.cpp ${ncx}/ncx_cpu_expert_iq_avx2.cpp)
-set(avx512_sources ${ncx}/ncx_cpu_expert_avx512.cpp ${ncx}/ncx_cpu_expert_iq_avx512.cpp)
-set(vnni_source ${ncx}/ncx_cpu_expert_avx512vnni.cpp)
 set_source_files_properties(${avx2_sources} PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-set_source_files_properties(${avx512_sources} PROPERTIES COMPILE_OPTIONS
-    "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mbmi2")
-set_source_files_properties(${vnni_source} PROPERTIES COMPILE_OPTIONS
-    "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c;-mbmi2")
 add_library(renza_ncx_cpuexp OBJECT EXCLUDE_FROM_ALL
-    ${ncx}/ncx_cpu_expert.cpp ${avx2_sources} ${avx512_sources} ${vnni_source})
+    ${ncx}/ncx_cpu_expert.cpp ${avx2_sources})
 target_include_directories(renza_ncx_cpuexp PUBLIC ${ncx} include)
 target_compile_definitions(renza_ncx_cpuexp PRIVATE NCX_CPUX_HAVE_X86=1)
 target_compile_options(renza_ncx_cpuexp PRIVATE -O3)
@@ -44,9 +38,8 @@ add_library(renza_ncx_pack OBJECT EXCLUDE_FROM_ALL ${ncx}/ncx_pack.cpp renza_mis
 target_include_directories(renza_ncx_pack PUBLIC ${nc} ${ncx} ${CMAKE_CURRENT_SOURCE_DIR} PRIVATE ${zd})
 
 add_library(renza_strata_ncx STATIC EXCLUDE_FROM_ALL
-    renza_ncx_unit.cu ${ncx}/ncx_peer.cu ${ncx}/ncx_kernels.cu
-    ${ncx}/ncx_vision.cu ${ncx}/ncx_vision_cpu.cpp ${ncx}/ncx_vision_img.cpp)
-target_include_directories(renza_strata_ncx PRIVATE ${ncx} third_party/stb)
+    renza_ncx_unit.cu ${ncx}/ncx_kernels.cu)
+target_include_directories(renza_strata_ncx PRIVATE ${ncx})
 # Strata v0.2.44's engine/CMakeLists.txt declares project(strata VERSION 0.1.96).
 target_compile_definitions(renza_strata_ncx PRIVATE NCX_VERSION="0.1.96")
 target_compile_options(renza_strata_ncx PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 --expt-relaxed-constexpr -lineinfo>)

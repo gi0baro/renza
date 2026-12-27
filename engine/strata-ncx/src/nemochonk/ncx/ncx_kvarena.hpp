@@ -101,12 +101,6 @@ public:
         for (const auto& r : regions_) t += r.reserved;
         return t;
     }
-    // bytes the arena needs for `tokens` tokens (what ensure(tokens) would have mapped)
-    size_t bytes_for(size_t tokens) const {
-        size_t t = 0;
-        for (const auto& r : regions_) t += round_up(tokens * r.bytes_per_token);
-        return t;
-    }
     // additional bytes ensure(tokens) must map across regions (0 when every region already covers `tokens` rows).
     // Checking per region prevents skipping ensure() when one region overshot due to the 4 MiB growth step while another needs growth.
     size_t bytes_needed(size_t tokens) const {
@@ -120,7 +114,6 @@ public:
         }
         return total;
     }
-    size_t tokens_max() const { return max_tokens_; }
     void release_all() {  // renza: bridge teardown
         shrink(0);
         const auto& a = strata::nemochonk::NcVmmApi::get();

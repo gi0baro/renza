@@ -39,8 +39,6 @@ template <bool ACT>
 __global__ void __launch_bounds__(32) k_iq_quant_act(
     const __nv_bfloat16* __restrict__ x, int K, float cs,
     int8_t* __restrict__ xq, float2* __restrict__ xd) {
-    ncpdl::trigger();
-    ncpdl::wait();
     const int ch = blockIdx.x;
     const int m  = blockIdx.y;
     const int lane = threadIdx.x;
@@ -63,8 +61,6 @@ template <int CODE, int MT, typename OutT>
 __global__ void __launch_bounds__(256) k_gemv_iq_q8(
     const uint8_t* __restrict__ raw, const int8_t* __restrict__ xq, const float2* __restrict__ xd,
     int M, int N, int K, int ld_y, int col_off, OutT* __restrict__ y) {
-    ncpdl::trigger();
-    ncpdl::wait();
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -224,8 +220,6 @@ __global__ void __launch_bounds__(256) k_gdp_in_iq6_fused(
     const __nv_bfloat16* __restrict__ wb, int nb,
     const __nv_bfloat16* __restrict__ x, const int8_t* __restrict__ xq, const float2* __restrict__ xd,
     int M, int K, __nv_bfloat16* __restrict__ dst) {
-    ncpdl::trigger();
-    ncpdl::wait();
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -345,8 +339,6 @@ __global__ void __launch_bounds__(256) k_gemv_bf16_pair_strided(
     const __nv_bfloat16* __restrict__ w0, int n0, int off0,
     const __nv_bfloat16* __restrict__ w1, int n1, int off1,
     const __nv_bfloat16* __restrict__ x, int M, int K, int ld_y, __nv_bfloat16* __restrict__ y) {
-    ncpdl::trigger();
-    ncpdl::wait();
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int idx = blockIdx.x * 8 + warp;

@@ -7,7 +7,7 @@ One binary, no Python at run time, usual APIs.
 Built and tuned for one Linux machine only: RTX 3090Ti, 128GB RAM, Zen3 CPU.
 It is public so anyone with the same hardware can fork it and experiment; issues and pull requests are not accepted.
 
-Built on ds4, Strata and Project Maya, with llama.cpp's ggml. MIT, see [LICENSE](LICENSE).
+Built on ds4 and Strata. MIT, see [LICENSE](LICENSE).
 
 ## Bootstrap
 

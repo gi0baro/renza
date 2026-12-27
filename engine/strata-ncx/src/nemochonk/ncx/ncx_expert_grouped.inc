@@ -25,34 +25,15 @@ static int grouped_device() {
     }
     return dev;
 }
-static int grouped_device_sm(int dev) {
-    static int sm[16] = {};
-    if (!sm[dev]) {
-        int maj = 0, min = 0;
-        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-            sm[dev] = maj * 10 + min;
-        }
-    }
-    return sm[dev];
-}
-#include "ncx_expert_bw.inc"  // sp-pp-bw: sm_120 block-scaled MXFP4 kernels (selected by g_bw_on in the launcher below)
-#include "ncx_expert_bw_big.inc"  // sp-basalt-pp: the same kernels for up to 64 pairs of an expert per CTA (big chunks)
 __device__ __forceinline__ uint32_t to_tf32(float x) {
     uint32_t r;
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
-#else
-    r = 0;  // the grouped path is gated off below sm_80 by the arch table
-#endif
     return r;
 }
 __device__ __forceinline__ void mma_tf32_m16n8k8(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#endif
 }
 // the 8 weights of one chunk (lane's share of a superblock), scaled
 __device__ __forceinline__ void sb_decode8(int code, const SbRaw& r, float (&w)[8]) {
@@ -262,12 +243,9 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
     // The choice must not depend on how many pairs one launch holds (pool prefill splits a chunk into resident / scratch groups whose sizes change with the pool state):
     // that made the same pair TF32 in one run and dp4a in another (plain vs drafted prefill, golden md5). Rows of the call decide: chunks of >= 32 rows only, never decode windows.
     const bool dp4a = g_grouped_dp4a && sc.aq && sc.as;
-    if ((!g_grouped_on && !dp4a) || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20) || g_expert_mode != 0) return false;
-    const int dev_sm = grouped_device_sm(grouped_device());
-    if (!dp4a && dev_sm < 80) return false;  // TF32 / INT8 mma.sync kernels compile to empty bodies below sm_80
-    const bool bw_path = !dp4a && g_bw_on && dev_sm == 120 && sc.aq != nullptr && sc.as != nullptr;
-    const bool i8_path = !dp4a && !bw_path && g_grouped_i8 > 0 && sc.aq != nullptr && sc.as != nullptr;
-    if (!dp4a && !bw_path && !i8_path && (sc.a == nullptr || sc.h == nullptr)) return false;
+    if ((!g_grouped_on && !dp4a) || g_cur_T < NCX_GROUPED_MIN_T || np < 1 || np > (1 << 20)) return false;
+    const bool i8_path = !dp4a && g_grouped_i8 > 0 && sc.aq != nullptr && sc.as != nullptr;
+    if (!dp4a && !i8_path && (sc.a == nullptr || sc.h == nullptr)) return false;
     int gdev = 0;
     cudaGetDevice(&gdev);
     gdev &= 15;
@@ -293,15 +271,11 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         g_grouped_attr[gdev] = true;
     }
     { static bool said[16] = {}; if (!said[gdev]) { said[gdev] = true; std::fprintf(stderr, "[ncx] grouped prefill experts active on GPU%d (%s)\n", gdev,
-        bw_path ? (g_bw_x2 ? "BW MXFP4/MXFP8 x2 fused" : "BW MXFP4/MXFP8 x1 fused") : (i8_path ? "INT8 mma fused" : "TF32 mma")); } }
+        (i8_path ? "INT8 mma fused" : "TF32 mma")); } }
     const int* wl_e = gs.wl;
     const int* wl_s = gs.wl + gs.cap2;
     const int* wl_c = gs.wl + 2 * gs.cap2;
     if (g_probe) g_probe("x_prep");
-    // sp-pp-bw: experts with MXFP4 in both matrices go to the sm_120 block-scaled MMA kernels (fp8 activations in sc.aq / sc.as), the rest stays on TF32 below
-    const bool bw = bw_path;
-    uint8_t* aq8 = reinterpret_cast<uint8_t*>(sc.aq);
-    uint8_t* as8 = reinterpret_cast<uint8_t*>(sc.as);
     if (i8_path) {  // sp-pp: INT8 mma path; work items of 8 * nt pairs (nt n-tiles share one weight decode)
         static const int nt_env = std::getenv("NCX_I8_NT") ? std::atoi(std::getenv("NCX_I8_NT")) : 0;
         int nt = nt_env > 0 ? nt_env : (g_cur_T < 768 ? 2 : 4);  // 4 n-tiles (32 pairs per item): kbench 5090 T=1024 1212 us vs 1684 (2) vs 1752 (8)
@@ -318,41 +292,18 @@ static bool launch_expert_pairs_grouped(const ExpDesc* tab, const int* d_ids, co
         return true;
     }
     k_group_pairs_t<NCX_GPC><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, gs.wl, gs.wl + gs.cap2, gs.wl + 2 * gs.cap2, gs.ng);
-    bool big = false;  // sp-basalt-pp: big-chunk item lists built (ncx_expert_bw_big.inc)
-    if (bw) {
-        static const uint8_t* s_e8_src[16] = {};
-        if (e8p == nullptr || e8p != s_e8_src[gdev]) {  // decode tables of S3_K / E8P (e8p is the pack's lattice table)
-            k_bw_tabs_init<<<16, 256, 0, st>>>(e8p);
-            s_e8_src[gdev] = e8p;
-        }
-        if (g_cur_T > g_bw_zq_cap[gdev]) {
-            if (g_bw_zq[gdev]) { cudaFree(g_bw_zq[gdev]); cudaFree(g_bw_zs[gdev]); }
-            g_bw_zq_cap[gdev] = std::max(g_cur_T, 1024);
-            if (cudaMalloc(&g_bw_zq[gdev], (size_t)g_bw_zq_cap[gdev] * 3072) != cudaSuccess ||
-                cudaMalloc(&g_bw_zs[gdev], (size_t)g_bw_zq_cap[gdev] * 64) != cudaSuccess) {
-                std::fprintf(stderr, "ncx: bw latent scratch alloc failed\n");
-                std::abort();
-            }
-        }
-        k_bw_prep_tok<<<g_cur_T, 192, 0, st>>>(sc.z, g_bw_zq[gdev], g_bw_zs[gdev], g_bw_x2);
-        big = ncx_bw_big_prepare(tab, d_ids, d_pairs, np, g_bw_x2, st);
-        ncx_bw_mm_all(big, false, tab, gs.order, wl_e, wl_s, wl_c, gs.ng, need2, np, g_bw_zq[gdev], g_bw_zs[gdev], K10, clamp_scale, aq8, as8, nullptr, g_bw_x2, st);
-    }
     if (sc.a != nullptr && sc.h != nullptr) {
-        k_expert_w1_m<<<dim3(4096 / 64, need2), 256, smem1, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.z, e8p, K10, sc.h, bw ? 1 : 0);
+        k_expert_w1_m<<<dim3(4096 / 64, need2), 256, smem1, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.z, e8p, K10, sc.h, 0);
     }
     if (g_probe) g_probe("x_w1");
     if (sc.a != nullptr && sc.h != nullptr) {
         for (int p0 = 0; p0 < np; p0 += 65535) {
             const int chunk = std::min(65535, np - p0);
-            k_expert_act<<<dim3(4096 / 128, chunk), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a, bw ? 1 : 0, p0);
+            k_expert_act<<<dim3(4096 / 128, chunk), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a, 0, p0);
         }
     }
-    if (bw) {
-        ncx_bw_mm_all(big, true, tab, gs.order, wl_e, wl_s, wl_c, gs.ng, need2, np, aq8, as8, K10, clamp_scale, nullptr, nullptr, sc.y, g_bw_x2, st);
-    }
     if (sc.a != nullptr && sc.h != nullptr) {
-        k_expert_w2_m<<<dim3(768 / 64, need2), 256, smem2, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.a, e8p, sc.y, bw ? 1 : 0);
+        k_expert_w2_m<<<dim3(768 / 64, need2), 256, smem2, st>>>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.a, e8p, sc.y, 0);
     }
     if (g_probe) g_probe("x_w2");
     return true;
