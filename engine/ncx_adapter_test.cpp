@@ -895,6 +895,41 @@ void test_planned() {
     for (auto* p : {&prompt, &next, &again, &late}) renza_tokens_free(p);
 }
 
+// The server's turns: capture with the sampled token unfed, other work, install, feed it.
+void test_paused_answer() {
+    Session t(32);
+    t.r.temperature = 1;
+    t.r.seed = 987654321;
+    fake.scores = {{6, 1.1f}, {7, 1.2f}, {8, 1.3f}};
+    const auto answer = [&](int pause_after, ncx_snapshot** snap) {
+        CHECK(t.sync({3, 4}) == RENZA_OK && t.decode(RENZA_TOKEN_NONE) == 1);
+        std::vector<int> tokens{t.out[0]};
+        while (tokens.size() < 8) {
+            if ((int)tokens.size() == pause_after) {
+                CHECK(ncx_session_capture(t.s, snap, err, sizeof err) == RENZA_OK);
+                const auto r = t.r;
+                t.r.seed = 5;
+                CHECK(t.sync({5, 6, 7}) == RENZA_OK && t.decode(RENZA_TOKEN_NONE) == 1 && t.decode(t.out[0]) == 1);
+                t.r = r;
+                CHECK(ncx_session_install(t.s, *snap, err, sizeof err) == RENZA_OK && fake.ring.valid);
+                CHECK(renza_session_pos(t.s) == 2 + pause_after - 1);
+            }
+            CHECK(t.decode(tokens.back()) == 1);
+            tokens.push_back(t.out[0]);
+        }
+        return tokens;
+    };
+    ncx_snapshot* snap = nullptr;
+    const auto alone = answer(0, &snap);
+    const auto draws = fake.draws;
+    fake.draws.clear();
+    const auto paused = answer(4, &snap);
+    CHECK(paused == alone);
+    fake.draws.erase(fake.draws.begin() + 4, fake.draws.begin() + 6);  // the other conversation's two
+    CHECK(fake.draws == draws);
+    ncx_snapshot_free(snap);
+}
+
 void test_off() {
     Session t(8, {"--spec", "0", "--prefix-cache", "0"});
     CHECK(ncx_engine_spec(t.e) == 1 && t.sync({3}) == RENZA_OK);
@@ -922,6 +957,7 @@ int main() {
     test_windows();
     test_sampling();
     test_off();
+    test_paused_answer();
     test_files();
     test_interrupted_snapshot();
     test_vision();

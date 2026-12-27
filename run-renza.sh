@@ -58,7 +58,7 @@ case $1 in
         args=(
             -c 1000000
             -m "$RENZA_MODELS/nemochonk-nano/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf"
-            --kv-disk-dir "$RENZA_KV_DIR" --kv-disk-space-mb 12288
+            --kv-disk-dir "$RENZA_KV_DIR" --kv-disk-space-mb 12288 --kv-ram-sessions 3 --parallel-turn-tokens 512
             --
             --kv bf16 --cpu-experts 6
         )
