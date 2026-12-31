@@ -26,6 +26,7 @@ struct Handle {
     bool mtp_live = false;
     bool device_fault = false;
     float last_sampled_temp = -1.f;
+    Copied copied;
 
     bool report_request = false;
     Spec2::Stats totals;
@@ -95,6 +96,7 @@ struct Handle {
 
     void restore(NcxCkpt& c) {
         ncx_ckpt_restore(e, c);
+        copied.rows = std::min(copied.rows, e.pos);
         mtp_live = e.mtp.loaded && g_serve_spec && c.mtp_ok;
         if (!mtp_live) CK(cudaMemcpy(last, c.hprev.data(), H * sizeof(bf16), cudaMemcpyHostToDevice));
         c.used = ++clock;
@@ -232,6 +234,7 @@ void reset(Handle& h) {
     h.live.clear();
     h.pictures.clear();
     h.cks.clear();
+    h.copied.rows = 0;
 }
 
 bool rewind(Handle& h, int pos) {
@@ -510,8 +513,9 @@ Transfer end_request(Handle& h, Ring& ring) {
 
 // Like ncx_ckpt_save + ncx_park_save, but always use the current frontier,
 // never a cached equal-length checkpoint. Use the same walk in both directions.
+// The DSA rows before `from` are left alone on both sides.
 template<class Byte>
-static Transfer transfer(Handle& h, Ring ring, Byte* data) {
+static Transfer transfer(Handle& h, Ring ring, Byte* data, int from) {
     Engine& e = h.e;
     cudaError_t status = cudaSuccess;
     auto copy = [&](void* device, size_t bytes) {
@@ -530,12 +534,18 @@ static Transfer transfer(Handle& h, Ring ring, Byte* data) {
         copy(l.gdp.v_conv, DV * 3 * sizeof(bf16));
         copy(l.gdp.ssm, GDP_HEADS * GDP_V * GDP_QK * sizeof(float));
     }
-    const size_t kv = e.pos * nc_kv_row_bytes(ATT_HD, e.kv_type);
+    auto rows = [&](void* device, size_t row) {
+        Byte* const next = data + (size_t)e.max_ctx * row;
+        data += (size_t)from * row;
+        if (e.pos > from) copy((uint8_t*)device + (size_t)from * row, (size_t)(e.pos - from) * row);
+        data = next;
+    };
+    const size_t kv = nc_kv_row_bytes(ATT_HD, e.kv_type);
     for (auto& l : e.L) {
         if (l.mixer != 2) continue;
-        copy(l.dsa.kc, kv);
-        copy(l.dsa.vc, kv);
-        copy(l.dsa.ikc, (size_t)e.pos * IDX_HD * sizeof(bf16));
+        rows(l.dsa.kc, kv);
+        rows(l.dsa.vc, kv);
+        rows(l.dsa.ikc, IDX_HD * sizeof(bf16));
     }
     copy(h.last, H * sizeof(bf16));
     auto& m = e.mtp;
@@ -562,20 +572,25 @@ static Transfer transfer(Handle& h, Ring ring, Byte* data) {
     return complete(h, status);
 }
 
-Transfer capture(Handle& h, const std::vector<int>& ids, Ring ring, uint8_t* data) {
+Transfer capture(Handle& h, const std::vector<int>& ids, Ring ring, uint8_t* data, uint64_t image) {
     if (ids != h.live || (int)ids.size() != h.e.pos) return Transfer::failed;
-    return transfer(h, ring, data);
+    const int from = h.copied.from(image);
+    h.copied = {};
+    const auto result = transfer(h, ring, data, from);
+    if (result == Transfer::ok) h.copied = {image, h.e.pos};
+    return result;
 }
 
-Transfer install(Handle& h, const std::vector<int>& ids, Ring ring, const uint8_t* data, bool pending) {
+Transfer install(Handle& h, const std::vector<int>& ids, Ring ring, const uint8_t* data, bool pending, uint64_t image) {
     reset(h);
     Engine& e = h.e;
     const int n = (int)ids.size();
     if (!e.ensure_kv_for(n)) return Transfer::failed;
     e.kv_ensure(n);
     e.pos = n;
-    const auto result = transfer(h, ring, data);
+    const auto result = transfer(h, ring, data, 0);
     if (result != Transfer::ok) return result;
+    h.copied = {image, n};
     h.live = ids;
     h.mtp_live = e.mtp.loaded && g_serve_spec && ring.valid;
     if (h.mtp_live) {

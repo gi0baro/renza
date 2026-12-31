@@ -19,7 +19,9 @@ struct Fake {
     renza_ncx::Layout layout{};
     renza_ncx::Ring ring{};
     renza_ncx::Transfer result = renza_ncx::Transfer::ok;
-    std::vector<uint8_t> image;
+    std::vector<uint8_t> image, whole;  // as a file holds them: the last one moved, and what a whole copy holds
+    renza_ncx::Copied copied;
+    int from = 0;
     renza_ncx::Handle* handle = nullptr;
     bool encoder = false, loan = false, decline = false;
     int borrows = 0, releases = 0, plans = 0;
@@ -35,6 +37,30 @@ struct Fake {
     float top_p = 0, min_p = 0;
     int top_k = 0;
 } fake;
+
+// A DSA row depends on its own token alone, as the device's on the tokens
+// up to it; the rows before `from` are left as the image has them.
+void fill(uint8_t* data, const std::vector<int>& ids, bool ring, int from) {
+    const size_t n = ids.size();
+    const int arrays = 3 * fake.layout.dsa_layers;
+    int part = 0;
+    renza_ncx::image_parts(fake.layout, n, ring, [&](uint64_t at, uint64_t bytes) {
+        const size_t row = part > 0 && part <= arrays ? bytes / n : 0;
+        for (size_t i = row * from; i < bytes; ++i) data[at + i] = (uint8_t)(part + i + ids[row ? i / row : i % n]);
+        if (part++ > arrays) data[at] = fake.scores.empty() ? 0 : fake.scores.front().id;
+    });
+}
+
+std::vector<uint8_t> packed(const uint8_t* data, size_t n, bool ring, uint64_t* hidden = nullptr) {
+    std::vector<uint8_t> out;
+    renza_ncx::image_parts(fake.layout, n, ring, [&](uint64_t at, uint64_t bytes) {
+        out.insert(out.end(), data + at, data + at + bytes);
+        if (hidden) *hidden = at;
+    });
+    return out;
+}
+
+void rows_rewritten() { fake.copied.rows = std::min(fake.copied.rows, (int)fake.live.size()); }
 
 } // namespace
 
@@ -63,6 +89,7 @@ void reset(Handle&) {
     fake.pictures.clear();
     fake.live.clear();
     fake.saved.clear();
+    rows_rewritten();
 }
 
 Transfer end_request(Handle&, Ring& ring) {
@@ -72,24 +99,28 @@ Transfer end_request(Handle&, Ring& ring) {
     return Transfer::ok;
 }
 
-Transfer capture(Handle&, const std::vector<int>& ids, Ring ring, uint8_t* data) {
+Transfer capture(Handle&, const std::vector<int>& ids, Ring ring, uint8_t* data, uint64_t image) {
     if (ids != fake.live) return Transfer::failed;
-    const auto len = sections(fake.layout, ids.size(), ring.valid);
-    for (size_t i = 0; i < len.bytes(); ++i) data[i] = (uint8_t)(i + ids[i % ids.size()]);
-    data[len.gdp + len.dsa] = fake.scores.empty() ? 0 : fake.scores.front().id;
-    fake.image.assign(data, data + len.bytes());
+    fake.from = fake.copied.from(image);
+    fill(data, ids, ring.valid, fake.from);
+    fake.image = packed(data, ids.size(), ring.valid);
+    std::vector<uint8_t> whole(image_bytes(fake.layout));
+    fill(whole.data(), ids, ring.valid, 0);
+    fake.whole = packed(whole.data(), ids.size(), ring.valid);
+    fake.copied = fake.result == Transfer::ok ? Copied{image, (int)ids.size()} : Copied{};
     return fake.result;
 }
 
-Transfer install(Handle& h, const std::vector<int>& ids, Ring ring, const uint8_t* data, bool pending) {
+Transfer install(Handle& h, const std::vector<int>& ids, Ring ring, const uint8_t* data, bool pending, uint64_t image) {
     ++fake.installs;
     reset(h);
     if (fake.result != Transfer::ok) return fake.result;
     fake.live = ids;
     fake.ring = ring;
-    const auto len = sections(fake.layout, ids.size(), ring.valid);
-    fake.image.assign(data, data + len.bytes());
-    if (pending) fake.scores = {{data[len.gdp + len.dsa], 1}};
+    fake.copied = {image, (int)ids.size()};
+    uint64_t hidden = 0;
+    fake.image = packed(data, ids.size(), ring.valid, &hidden);
+    if (pending) fake.scores = {{data[hidden], 1}};
     return Transfer::ok;
 }
 
@@ -97,6 +128,7 @@ bool rewind(Handle&, int pos) {
     for (const auto& saved : fake.saved) {
         if ((int)saved.size() == pos) {
             fake.live = saved;
+            rows_rewritten();
             while (!fake.pictures.empty() && fake.pictures.back().end > pos) fake.pictures.pop_back();
             return true;
         }
@@ -127,6 +159,7 @@ int begin(Handle& h, const int* ids, int n, Pictures pictures) {
     for (const auto& saved : fake.saved)
         if (saved.size() > fake.live.size() && matches(saved)) fake.live = saved;
     std::erase_if(fake.saved, [](const auto& v) { return v.size() > fake.live.size(); });
+    rows_rewritten();
     fake.pictures = std::move(pictures);
     fake.rows.clear();
     fake.positions.clear();
@@ -149,6 +182,7 @@ int finish(Handle& h, bool interrupted) {
         else fake.live = fake.saved.back();
     }
     while (!fake.pictures.empty() && fake.pictures.back().end > (int)fake.live.size()) fake.pictures.pop_back();
+    rows_rewritten();
     return (int)fake.live.size();
 }
 
@@ -930,6 +964,41 @@ void test_paused_answer() {
     ncx_snapshot_free(snap);
 }
 
+// A copy brought up to date holds, and writes, what a copy taken whole does.
+void test_updated_copy() {
+    const std::string file = std::string(gguf) + ".ncx";
+    Session t(32);
+    ncx_snapshot *kept = nullptr, *other = nullptr;
+    const auto update = [&](ncx_snapshot** snap, int from) {
+        CHECK(ncx_session_capture(t.s, snap, err, sizeof err) == RENZA_OK && fake.from == from);
+        CHECK(fake.image == fake.whole);
+        CHECK(ncx_snapshot_write(*snap, file.c_str(), err, sizeof err) == RENZA_OK);
+        const auto written = read_file(file.c_str());
+        const auto image = written.begin() + sizeof(renza_ncx::Header) + fake.live.size() * sizeof(int);
+        CHECK(Bytes(image, written.end() - sizeof(uint64_t)) == fake.whole);
+    };
+    CHECK(t.sync({1, 3, 5, 6}) == RENZA_OK);
+    update(&kept, 0);
+    CHECK(t.sync({1, 3, 5, 6, 7, 8, 9}) == RENZA_OK);
+    update(&kept, 4);
+    update(&kept, 7);
+    // Back to the checkpoint at 4: the rows after it are others now.
+    CHECK(t.sync({1, 3, 5, 6, 2, 2, 2, 2}) == RENZA_OK && renza_session_reused(t.s) == 4);
+    update(&kept, 4);
+    // Shorter than the copy: its image starts again.
+    CHECK(t.sync({1, 3, 5, 6, 2}) == RENZA_OK && renza_session_reused(t.s) == 4);
+    update(&kept, 0);
+    update(&other, 0);
+    CHECK(t.sync({1, 3, 5, 6, 2, 4, 4}) == RENZA_OK);
+    update(&kept, 0);
+    CHECK(ncx_session_install(t.s, other, err, sizeof err) == RENZA_OK);
+    CHECK(t.sync({1, 3, 5, 6, 2, 9, 9, 9}) == RENZA_OK && renza_session_reused(t.s) == 5);
+    update(&other, 5);
+    ncx_snapshot_free(kept);
+    ncx_snapshot_free(other);
+    CHECK(unlink(file.c_str()) == 0);
+}
+
 void test_off() {
     Session t(8, {"--spec", "0", "--prefix-cache", "0"});
     CHECK(ncx_engine_spec(t.e) == 1 && t.sync({3}) == RENZA_OK);
@@ -958,6 +1027,7 @@ int main() {
     test_sampling();
     test_off();
     test_paused_answer();
+    test_updated_copy();
     test_files();
     test_interrupted_snapshot();
     test_vision();

@@ -40,4 +40,24 @@ inline Sections sections(const Layout& l, uint64_t n, bool ring) {
     };
 }
 
+// A host image keeps every DSA array at its place for a whole context, so a
+// conversation that grows leaves the rows already copied where they are.
+inline uint64_t image_bytes(const Layout& l) { return sections(l, l.ctx, true).bytes(); }
+
+// part(offset in the image, bytes) for what n tokens use, in file order.
+template<class Part>
+void image_parts(const Layout& l, uint64_t n, bool ring, Part part) {
+    const Sections used = sections(l, n, ring);
+    part(0, used.gdp);
+    uint64_t at = used.gdp;
+    const uint64_t rows[] = {l.kv_row, l.kv_row, uint64_t{2} * l.idx_hd};
+    for (uint32_t layer = 0; layer < l.dsa_layers; ++layer) {
+        for (uint64_t row : rows) {
+            part(at, n * row);
+            at += l.ctx * row;
+        }
+    }
+    part(at, used.hidden + used.ring);
+}
+
 } // namespace renza_ncx

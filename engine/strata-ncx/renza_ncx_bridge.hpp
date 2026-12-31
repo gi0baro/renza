@@ -75,12 +75,23 @@ struct Ring {
     uint32_t valid, pos, low, high;
 };
 
-// The device image is GDP, DSA, last hidden, then the ring if valid.
+// The host image the device's DSA rows were last copied to or installed from,
+// and how many leading rows have not been written again since.
+struct Copied {
+    uint64_t image = 0;
+    int rows = 0;
+
+    int from(uint64_t to) const { return to == image ? rows : 0; }
+};
+
+// The device image is GDP, DSA, last hidden, then the ring if valid; the host
+// keeps it as renza_ncx_file.hpp lays it out, under a nonzero name of its own.
+// capture copies the DSA rows that image does not hold yet, the rest whole.
 // A failed install has touched the device; a dead one cannot be reset.
 enum class Transfer { ok, failed, dead };
 Transfer end_request(Handle& h, Ring& ring);
-Transfer capture(Handle& h, const std::vector<int>& ids, Ring ring, uint8_t* data);
-Transfer install(Handle& h, const std::vector<int>& ids, Ring ring, const uint8_t* data, bool pending);
+Transfer capture(Handle& h, const std::vector<int>& ids, Ring ring, uint8_t* data, uint64_t image);
+Transfer install(Handle& h, const std::vector<int>& ids, Ring ring, const uint8_t* data, bool pending, uint64_t image);
 
 Handle* open(const Options& opt, Info& info, bool& started, std::string& why);
 void close(Handle* h);

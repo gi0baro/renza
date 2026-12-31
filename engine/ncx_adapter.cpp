@@ -13,6 +13,7 @@ extern "C" {
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <cmath>
 #include <memory>
@@ -20,10 +21,40 @@ extern "C" {
 
 namespace bridge = renza_ncx;
 
+namespace {
+
+struct Unmap {
+    size_t bytes = 0;
+    void operator()(uint8_t* image) const { munmap(image, bytes); }
+};
+using Image = std::unique_ptr<uint8_t, Unmap>;
+
+uint64_t images = 0;
+
+}
+
 struct ncx_snapshot {
     bridge::Header header{};
     std::vector<int> ids;
-    std::unique_ptr<uint8_t[]> data;
+    Image data;
+    uint64_t image = 0;
+
+    // Address space for a whole context: the system backs the pages written.
+    void reserve(const bridge::Layout& layout) {
+        data.reset();
+        const size_t bytes = bridge::image_bytes(layout);
+        void* fresh = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (fresh == MAP_FAILED) throw std::bad_alloc();
+        data = Image(static_cast<uint8_t*>(fresh), Unmap{bytes});
+        image = ++images;
+    }
+
+    template<class Part>
+    void parts(Part part) const {
+        bridge::image_parts(header.binding.layout, header.tokens, header.mtp.valid, [&](uint64_t at, uint64_t bytes) {
+            if (bytes) part(data.get() + at, bytes);
+        });
+    }
 };
 
 namespace {
@@ -449,7 +480,7 @@ uint64_t checksum(const ncx_snapshot& snap) {
     XXH64_reset(&hash, 0);
     XXH64_update(&hash, &snap.header, sizeof snap.header);
     XXH64_update(&hash, snap.ids.data(), snap.ids.size() * sizeof(int));
-    XXH64_update(&hash, snap.data.get(), snap.header.sections.bytes());
+    snap.parts([&](const uint8_t* part, uint64_t bytes) { XXH64_update(&hash, part, bytes); });
     return XXH64_digest(&hash);
 }
 
@@ -466,7 +497,7 @@ int restore(renza_session* s, const ncx_snapshot& snap, char* err, size_t errlen
     const auto& h = snap.header;
     bridge::Transfer result;
     try {
-        result = bridge::install(*b.handle, snap.ids, h.mtp, snap.data.get(), h.pending);
+        result = bridge::install(*b.handle, snap.ids, h.mtp, snap.data.get(), h.pending, snap.image);
     } catch (const std::bad_alloc&) {
         result = bridge::Transfer::failed;
     }
@@ -496,9 +527,10 @@ int ncx_session_load(renza_session* s, FILE* fp, uint64_t bytes, char* err, size
     if (std::fread(snap.ids.data(), sizeof(int), h.tokens, fp) != h.tokens) return error(err, errlen, truncated);
     for (int id : snap.ids)
         if ((uint32_t)id >= h.binding.layout.vocab) return error(err, errlen, "saved token is outside the vocabulary");
-    snap.data.reset(new uint8_t[h.sections.bytes()]);
-    if (std::fread(snap.data.get(), h.sections.bytes(), 1, fp) != 1 || std::fread(&trailer, sizeof trailer, 1, fp) != 1)
-        return error(err, errlen, truncated);
+    snap.reserve(h.binding.layout);
+    bool read = true;
+    snap.parts([&](uint8_t* part, uint64_t bytes) { read = read && std::fread(part, bytes, 1, fp) == 1; });
+    if (!read || std::fread(&trailer, sizeof trailer, 1, fp) != 1) return error(err, errlen, truncated);
     if (trailer != checksum(snap)) return error(err, errlen, "ncx saved session checksum mismatch");
     return restore(s, snap, err, errlen);
 } catch (const std::bad_alloc&) {
@@ -523,6 +555,9 @@ int ncx_session_capture(renza_session* s, ncx_snapshot** snap, char* err, size_t
     *snap = nullptr;
     if (!dst) dst = std::make_unique<ncx_snapshot>();
     auto& h = dst->header;
+    // An image that held more tokens would keep their pages: start it again.
+    if (!dst->data || (uint32_t)s->tokens.len < h.tokens || std::memcmp(&h.binding, &b.binding, sizeof b.binding))
+        dst->reserve(b.binding.layout);
     h.binding = b.binding;
     h.tokens = s->tokens.len;
     h.pending = state(s).pending;
@@ -530,14 +565,9 @@ int ncx_session_capture(renza_session* s, ncx_snapshot** snap, char* err, size_t
     const auto ended = bridge::end_request(*b.handle, h.mtp);
     if (ended != bridge::Transfer::ok) return transfer_failure(s, ended, false, err, errlen);
     state(s).sampling_set = false;
-    const auto lengths = bridge::sections(b.binding.layout, h.tokens, h.mtp.valid);
-    if (lengths.bytes() != h.sections.bytes()) {
-        dst->data.reset();
-        dst->data.reset(new uint8_t[lengths.bytes()]);
-    }
-    h.sections = lengths;
+    h.sections = bridge::sections(b.binding.layout, h.tokens, h.mtp.valid);
     dst->ids.assign(s->tokens.v, s->tokens.v + h.tokens);
-    const auto result = bridge::capture(*b.handle, dst->ids, h.mtp, dst->data.get());
+    const auto result = bridge::capture(*b.handle, dst->ids, h.mtp, dst->data.get(), dst->image);
     if (result != bridge::Transfer::ok) return transfer_failure(s, result, false, err, errlen);
     *snap = dst.release();
     return RENZA_OK;
@@ -560,9 +590,9 @@ int ncx_snapshot_write(const ncx_snapshot* snap, const char* path, char* err, si
     const auto& h = snap->header;
     const uint64_t trailer = checksum(*snap);
     bool ok = f && std::fwrite(&h, sizeof h, 1, f) == 1 &&
-              std::fwrite(snap->ids.data(), sizeof(int), h.tokens, f) == h.tokens &&
-              std::fwrite(snap->data.get(), h.sections.bytes(), 1, f) == 1 &&
-              std::fwrite(&trailer, sizeof trailer, 1, f) == 1 && std::fflush(f) == 0 && fsync(fd) == 0;
+              std::fwrite(snap->ids.data(), sizeof(int), h.tokens, f) == h.tokens;
+    snap->parts([&](const uint8_t* part, uint64_t bytes) { ok = ok && std::fwrite(part, bytes, 1, f) == 1; });
+    ok = ok && std::fwrite(&trailer, sizeof trailer, 1, f) == 1 && std::fflush(f) == 0 && fsync(fd) == 0;
     int failure = errno;
     if (!f) close(fd);
     else if (std::fclose(f) != 0 && ok) {
