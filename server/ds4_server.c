@@ -16967,6 +16967,33 @@ static void server_request_decode_stop(server *s) {
     pthread_mutex_unlock(&s->model_mu);
 }
 
+/* renza: the KV store's files do not outlive the process, so nothing is
+ * persisted at shutdown either.  A file being written is NAME.tmp.PID. */
+static void kv_cache_remove_files(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) {
+        if (errno != ENOENT)
+            server_log(DS4_LOG_DEFAULT, "ds4-server: cannot clear KV cache directory %s: %s",
+                       dir, strerror(errno));
+        return;
+    }
+    enum { NAME_LEN = 43 };
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        char name[NAME_LEN + 1], sha[41];
+        const char *rest = de->d_name + strnlen(de->d_name, NAME_LEN);
+        if (*rest && strncmp(rest, ".tmp.", 5)) continue;
+        snprintf(name, sizeof(name), "%.*s", NAME_LEN, de->d_name);
+        if (!sha_hex_name(name, sha)) continue;
+        char *path = path_join(dir, de->d_name);
+        if (unlink(path) != 0)
+            server_log(DS4_LOG_DEFAULT, "ds4-server: cannot remove KV cache file %s: %s",
+                       path, strerror(errno));
+        free(path);
+    }
+    closedir(d);
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
@@ -17118,6 +17145,7 @@ int main(int argc, char **argv) {
     }
 
     if (cfg.kv_disk_dir) {
+        kv_cache_remove_files(cfg.kv_disk_dir);
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);
     }
@@ -17253,16 +17281,7 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&s.mu);
     kv_cache_ram_stop(&s);
 
-    for (int i = 0; s.kv.enabled && i < s.slot_count; i++) {
-        server_slot *slot = &s.slots[i];
-        if (slot->live_paused) continue;
-        const ds4_tokens *tokens = ds4_session_tokens(slot->session);
-        if (!tokens || tokens->len < s.kv.opt.min_tokens) continue;
-        server_log(DS4_LOG_KVCACHE,
-                   "ds4-server: persisting resident KV cache before shutdown slot=%d tokens=%d",
-                   i, tokens->len);
-        kv_cache_store_current(&s, slot, "shutdown");
-    }
+    if (cfg.kv_disk_dir) kv_cache_remove_files(cfg.kv_disk_dir);
     server_close_resources(&s);
     return 0;
 }
