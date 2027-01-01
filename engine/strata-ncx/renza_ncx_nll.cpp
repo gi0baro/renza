@@ -107,10 +107,11 @@ int main(int argc, char** argv) try {
         std::string_view key = argv[arg++];
         if (key == "--prompt") prompt = true;
         else if (key == "--kv" && arg < argc) opt.kv = argv[arg++];
+        else if (key == "--mask" && arg < argc) opt.mask = argv[arg++];
         else throw std::runtime_error("unknown or incomplete option: " + std::string(key));
     }
     if (argc - arg < 3 || (argc - arg) % 2 == 0 || (opt.kv != "bf16" && opt.kv != "q8")) {
-        std::fprintf(stderr, "usage: renza-ncx-nll [--kv bf16|q8] [--prompt] MODEL INPUT.ids OUTPUT.tsv [INPUT.ids OUTPUT.tsv ...]\n");
+        std::fprintf(stderr, "usage: renza-ncx-nll [--kv bf16|q8] [--mask FILE] [--prompt] MODEL INPUT.ids OUTPUT.tsv [INPUT.ids OUTPUT.tsv ...]\n");
         return 2;
     }
     opt.model = argv[arg++];

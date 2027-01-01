@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fetches the pinned model file for NemoChonk Nano into --models/nemochonk-nano/. A file that matches its pin
+# Fetches the pinned files for NemoChonk Nano into --models/nemochonk-nano/. A file that matches its pin
 # (size and SHA-256) is skipped; a mismatch stops the script with an error and nothing is deleted.
 set -euo pipefail
 
@@ -59,3 +59,9 @@ model=NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf
 
 fetch "$model_dir/$model" "$repo_url/$model" 58510837120 \
     e48b54426894d4eb86e13927a19609d6bfef94aacf197681c86a90a049e66d6b
+
+mask_url=https://huggingface.co/Maximilian228/Mistral-5-Nano-Uncensored-Mask-Strata/resolve/0c1425cca19c0e93d92e23bac7737fe795365c53
+mask=mistral-5-nano-uncensored.gguf
+
+fetch "$model_dir/$mask" "$mask_url/$mask" 111232 \
+    77d4f670eb538258c2d546bbaf5ea2306e353f3c8aca63a36771f52373ffd177

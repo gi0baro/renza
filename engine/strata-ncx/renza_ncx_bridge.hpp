@@ -15,7 +15,7 @@ namespace renza_ncx {
 struct Handle;
 
 struct Options {
-    std::string model, dmtp_path, kv, taps;
+    std::string model, dmtp_path, kv, taps, mask;
     int ctx = 8192, tmax = -1;
     int cpu_experts_arg = -1, prefix_cache_arg = 1, max_ckpts_arg = 12;
     int spec_arg = 1;
@@ -35,6 +35,7 @@ struct Options {
             else if (a == "--prefix-cache") prefix_cache_arg = std::atoi(nx().c_str());
             else if (a == "--max-ckpts") max_ckpts_arg = std::atoi(nx().c_str());
             else if (a == "--taps") taps = nx();
+            else if (a == "--mask") mask = nx();
             else if (a == "--ctx") ctx = std::atoi(nx().c_str());
             else if (a == "--tmax") tmax = std::atoi(nx().c_str());
             else if (a == "--vram-gib") vram_cap = std::atof(nx().c_str());

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: %s PRESET\nPresets: qwen, qwen-loop, deepseek, nemochonk\n' "$0" >&2
+    printf 'Usage: %s PRESET\nPresets: qwen, qwen-loop, deepseek, nemochonk, nemochonk-abl\n' "$0" >&2
     exit 2
 }
 
@@ -50,7 +50,7 @@ case $1 in
             --reserve-mib 390 --cpu-threads 6
         )
         ;;
-    nemochonk)
+    nemochonk|nemochonk-abl)
         # Integer kernels. Writing: NCX_EXP_I8=1 (experts), NCX_IQ_FP32=0 (dense weights).
         # Reading a prompt: NCX_GROUPED_I8=1; set it to 0 to read in floating point again (about 25% slower).
         # NCX_OVERLAP=0: the mixer on a second stream is no faster on this card and costs 85 hot experts.
@@ -62,6 +62,9 @@ case $1 in
             --
             --kv bf16 --cpu-experts 6
         )
+        if [[ $1 == nemochonk-abl ]]; then
+            args+=(--mask "$RENZA_MODELS/nemochonk-nano/mistral-5-nano-uncensored.gguf")
+        fi
         ;;
     *) usage ;;
 esac

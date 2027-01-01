@@ -45,6 +45,7 @@ RENZA_API_KEY=... ./run-renza.sh qwen
 RENZA_API_KEY=... ./run-renza.sh qwen-loop
 RENZA_API_KEY=... ./run-renza.sh deepseek
 RENZA_API_KEY=... ./run-renza.sh nemochonk
+RENZA_API_KEY=... ./run-renza.sh nemochonk-abl
 ```
 
 After an engine change, re-tune Qwen or DeepSeek with `uv run tools/calibrate.py -- <the renza command line from run-renza.sh>`

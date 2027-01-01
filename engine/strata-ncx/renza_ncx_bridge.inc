@@ -189,6 +189,7 @@ Handle* open(const Options& opt, Info& info, bool& started, std::string& why) {
         why = dmtp_path.empty() ? "ncx failed to load the embedded Mistral MTP head" : "ncx failed to load " + dmtp_path;
         return nullptr;
     }
+    if (!opt.mask.empty() && !load_mask(e, opt.mask, why)) return nullptr;
     if (g_serve_spec) gdp_hist_setup(e);
     h->mtp_live = e.mtp.loaded && g_serve_spec;
     h->last = e.mtp.loaded ? e.mtp.h_prev : e.dalloc<bf16>(H);
